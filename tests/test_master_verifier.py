@@ -25,7 +25,7 @@ def _make_clip(path: Path, *, dur: float, color: str, vol: float | None) -> Path
     _ff([
         "-f", "lavfi", "-i", f"color=c={color}:s=640x360:r=24:d={dur:.3f}",
         *a_src,
-        "-r", "24", "-vsync", "cfr",
+        "-r", "24", "-fps_mode", "cfr",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
         str(path),
     ])
@@ -43,7 +43,7 @@ def _concat_clips(clips: list[Path], out: Path) -> Path:
     fc = ";".join(filt) + ";" + "".join(pairs) + f"concat=n={len(clips)}:v=1:a=1[vout][aout]"
     _ff([
         *inputs, "-filter_complex", fc, "-map", "[vout]", "-map", "[aout]",
-        "-r", "24", "-vsync", "cfr", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+        "-r", "24", "-fps_mode", "cfr", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
         str(out),
     ])
     return out
@@ -161,3 +161,26 @@ def test_reconcile_subtitles_with_bundles_flags_mismatch(tmp_path: Path) -> None
     )
     assert len(bad_findings) == 1
     assert bad_findings[0].code == "SUBTITLE_SCRIPT_MISMATCH"
+
+
+def test_verify_master_release_flags_truncated_audio_stream(tmp_path: Path) -> None:
+    trunc = tmp_path / "truncated_audio.mp4"
+    _ff([
+        "-f", "lavfi", "-i", "color=c=navy:s=640x360:r=24:d=6.0",
+        "-f", "lavfi", "-t", "2.0", "-i", "sine=frequency=440:sample_rate=44100,volume=0.12",
+        "-map", "0:v", "-map", "1:a",
+        "-r", "24", "-fps_mode", "cfr",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+        str(trunc),
+    ])
+    rep = verify_master_release(
+        trunc,
+        profile="archive",
+        expected_frames=144,
+        expected_width=640,
+        expected_height=360,
+        expected_fps=24.0,
+        title_card_windows=[],
+    )
+    assert rep.ok is False
+    assert "AUDIO_STREAM_TRUNCATED" in {e.code for e in rep.errors}

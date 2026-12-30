@@ -6,7 +6,7 @@ import os
 from typing import Any
 from urllib import request
 
-QUALITY_DECISIONS = ("passed", "warning", "failed", "unavailable")
+QUALITY_DECISIONS = ("passed", "warning", "failed", "unavailable", "held_sentinel_conflict")
 
 
 def evaluate_artifact(artifact: dict, stage: str) -> dict:
@@ -51,8 +51,10 @@ def build_supervisor_verdict(
     if clean_stage not in {"storyboard", "image", "video", "audio", "final"}:
         raise ValueError(f"unsupported stage for quality verdict: {stage}")
     clean_decision = (decision or "").strip().lower()
-    if clean_decision not in {"passed", "warning", "failed"}:
-        raise ValueError(f"decision must be one of passed, warning, failed; got {decision!r}")
+    if clean_decision not in {"passed", "warning", "failed", "held_sentinel_conflict"}:
+        raise ValueError(
+            f"decision must be one of passed, warning, failed, held_sentinel_conflict; got {decision!r}"
+        )
 
     normalized_scores: dict[str, float] = {}
     if scores is not None:
@@ -75,11 +77,11 @@ def build_supervisor_verdict(
         if normalized_scores:
             overall_score = compute_weighted_score(normalized_scores, profile)
         else:
-            overall_score = {"passed": 1.0, "warning": 0.65, "failed": 0.25}[clean_decision]
+            overall_score = {"passed": 1.0, "warning": 0.65, "failed": 0.25, "held_sentinel_conflict": 0.40}[clean_decision]
     elif normalized_scores:
         overall_score = round(sum(normalized_scores.values()) / len(normalized_scores), 4)
     else:
-        overall_score = {"passed": 1.0, "warning": 0.65, "failed": 0.25}[clean_decision]
+        overall_score = {"passed": 1.0, "warning": 0.65, "failed": 0.25, "held_sentinel_conflict": 0.40}[clean_decision]
 
     clean_failures: list[str] = []
     if failures is not None:

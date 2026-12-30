@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
+from .atomic_io import atomic_replace_with_retry
+
 COSYVOICE_PRESETS: dict[str, Any] = {
     "narrator": "longshu_v2",
     "default": "longxiaochun_v2",
@@ -192,7 +194,7 @@ class FakeTTSProvider:
 class WindowsTTSProvider:
     """Offline spoken WAV output using an installed Windows desktop voice."""
 
-    def synthesize(self, text: str, output: str | Path) -> Path:
+    def synthesize(self, text: str, output: str | Path, *, voice=None) -> Path:
         import json
         import subprocess
         from uuid import uuid4
@@ -215,15 +217,37 @@ try {
   $speech.Speak($payload.text)
 } finally { $speech.Dispose() }
 '''
+        if voice:
+            script = '''
+$ErrorActionPreference = 'Stop'
+$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Media.SpeechSynthesis.SpeechSynthesizer,Windows.Media.SpeechSynthesis,ContentType=WindowsRuntime]
+$synth = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::new()
+try {
+  $selected = @([Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object { $_.DisplayName -ceq $payload.voice })
+  if ($selected.Count -ne 1) { throw "Unavailable or ambiguous installed voice" }
+  $synth.Voice = $selected[0]
+  $op = $synth.SynthesizeTextToStreamAsync($payload.text)
+  $bridge = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetGenericArguments().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+  } | Select-Object -First 1
+  $task = $bridge.MakeGenericMethod([Windows.Media.SpeechSynthesis.SpeechSynthesisStream]).Invoke($null,@($op))
+  $stream = $task.GetAwaiter().GetResult()
+  $reader = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream)
+  $file = [IO.File]::Create($payload.output)
+  try { $reader.CopyTo($file) } finally { $file.Dispose(); $reader.Dispose() }
+} finally { $synth.Dispose() }
+'''
         try:
             subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
-                           input=json.dumps({'text': text, 'output': str(temporary)}, ensure_ascii=True).encode(),
+                           input=json.dumps({'text': text, 'output': str(temporary), 'voice': voice}, ensure_ascii=True).encode(),
                            capture_output=True, check=True, timeout=120,
                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             with wave.open(str(temporary), 'rb') as audio:
                 if audio.getnframes() == 0:
                     raise ValueError('Speech provider returned empty audio')
-            temporary.replace(target)
+            atomic_replace_with_retry(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
         return target
@@ -317,7 +341,7 @@ class CosyVoiceTTSProvider:
         resolved_voice = self._normalize_voice(self.model, voice or self.voice)
         audio_bytes = b""
         last_exc: Exception | None = None
-        for attempt in range(5):
+        for attempt in range(1 if getattr(self, "single_submission", False) else 5):
             try:
                 if attempt > 0:
                     time.sleep(1.5 * attempt)
@@ -351,7 +375,7 @@ class CosyVoiceTTSProvider:
             with wave.open(str(temporary), "rb") as wav_file:
                 if wav_file.getnframes() == 0:
                     raise ValueError("CosyVoice returned empty WAV frames")
-            temporary.replace(target)
+            atomic_replace_with_retry(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
         return target
@@ -436,7 +460,7 @@ class EdgeNeuralTTSProvider:
 
         last_exc: Exception | None = None
         try:
-            for attempt in range(3):
+            for attempt in range(1 if getattr(self, "single_submission", False) else 3):
                 try:
                     asyncio.run(_save_mp3())
                     if temp_mp3.is_file() and temp_mp3.stat().st_size > 128:
@@ -469,7 +493,7 @@ class EdgeNeuralTTSProvider:
             with wave.open(str(temp_wav), "rb") as wav_file:
                 if wav_file.getnframes() == 0:
                     raise ValueError("EdgeNeuralTTSProvider produced empty WAV frames")
-            temp_wav.replace(target)
+            atomic_replace_with_retry(temp_wav, target)
         finally:
             temp_mp3.unlink(missing_ok=True)
             temp_wav.unlink(missing_ok=True)
@@ -695,7 +719,7 @@ def _try_align_dialogue_to_video_bursts(
                 w_out.setsampwidth(sw)
                 w_out.setframerate(sr)
                 w_out.writeframes(bytes(canvas))
-            out_tmp.replace(target)
+            atomic_replace_with_retry(out_tmp, target)
             if hasattr(shot, "sub_captions"):
                 shot.sub_captions = sub_caps
             return target
@@ -746,7 +770,7 @@ def _apply_inner_monologue_fx(wav_path: Path, speaker: str, tts: Any) -> Path:
             check=False,
         )
         if proc.returncode == 0 and tmp_fx.is_file() and tmp_fx.stat().st_size > 44:
-            tmp_fx.replace(wav_path)
+            atomic_replace_with_retry(tmp_fx, wav_path)
     except OSError:
         pass
     finally:
@@ -874,10 +898,128 @@ def synthesize_shot_audio(
             out_wav.setsampwidth(base_params[1])
             out_wav.setframerate(base_params[2])
             out_wav.writeframes(bytes(combined_frames))
-        temporary.replace(target)
+        atomic_replace_with_retry(temporary, target)
         if hasattr(shot, "sub_captions"):
             shot.sub_captions = sub_captions
         return target
     finally:
         for temp in temp_parts:
             temp.unlink(missing_ok=True)
+
+
+def verify_dry_stem_pronunciation(
+    audio_path: str | Path,
+    *,
+    expected_line: str,
+    speaker: str = "Speaker",
+    style: str = "Dialogue",
+    expected_gender: str | None = None,
+    character_bible: dict[str, dict[str, Any]] | None = None,
+    backend: Any = None,
+) -> dict[str, Any]:
+    """Audit a synthesized or recorded dry voice stem BEFORE paying for video/lipsync."""
+    from .character_bible import resolve_character_voice_spec
+    from .mandarin_phonetics import compare_mandarin_pronunciation, scan_tts_pronunciation_risks
+    from .speech_audit import FasterWhisperBackend, audit_shot_speech
+
+    stem_path = Path(audio_path)
+    if not stem_path.is_file():
+        raise FileNotFoundError(f"Dry audio stem not found: {stem_path}")
+    resolved_gender = expected_gender
+    if not resolved_gender and speaker and speaker != "Speaker" and character_bible:
+        vspec = resolve_character_voice_spec(speaker, character_bible)
+        if vspec.get("gender") in {"male", "female"}:
+            resolved_gender = vspec["gender"]
+
+    be = backend or FasterWhisperBackend()
+    report = audit_shot_speech(
+        stem_path,
+        shot_id="dry-stem",
+        expected_line=expected_line,
+        speaker=speaker,
+        style=style,
+        backend=be,
+        expected_gender=resolved_gender,
+        check_asd_lip_sync=False,
+    )
+    pron = compare_mandarin_pronunciation(expected_line, report.transcript_text)
+    return {
+        "ok": bool(report.ok),
+        "audio_path": str(stem_path),
+        "expected_line": expected_line,
+        "transcript": report.transcript_text,
+        "cer": report.cer,
+        "phonetic_cer": pron.phonetic_cer,
+        "pronunciation": pron.to_dict(),
+        "risk_words": scan_tts_pronunciation_risks(expected_line),
+        "errors": [e.to_dict() for e in report.errors],
+        "warnings": [w.to_dict() for w in report.warnings],
+        "f0_hz": report.f0_hz,
+    }
+
+
+def synthesize_and_verify_shot_audio(
+    tts: Any,
+    shot: Any,
+    output: str | Path,
+    *,
+    speech_mode: str = "auto",
+    voice_cast: dict[str, str] | None = None,
+    pause_seconds: float = 0.18,
+    character_bible: dict[str, dict[str, Any]] | None = None,
+    backend: Any = None,
+    max_attempts: int = 2,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Synthesize a shot's dry WAV stem and immediately verify pronunciation/gender before video render."""
+    dialogue_lines = getattr(shot, "dialogue_lines", None) or []
+    narration = (getattr(shot, "narration", None) or "").strip()
+    expected_parts: list[str] = []
+    speaker = "旁白"
+    style = "Voiceover"
+    if speech_mode != "dialogue_only" and narration:
+        expected_parts.append(narration)
+    for line in dialogue_lines:
+        if isinstance(line, dict) and str(line.get("text") or "").strip():
+            expected_parts.append(str(line["text"]).strip())
+            speaker = str(line.get("speaker") or speaker)
+            style = "Dialogue"
+    expected_line = "".join(expected_parts).strip()
+
+    attempts = max(1, int(max_attempts))
+    last_check: dict[str, Any] | None = None
+    out_path = Path(output)
+    for attempt in range(1, attempts + 1):
+        out_path = synthesize_shot_audio(
+            tts,
+            shot,
+            output,
+            speech_mode=speech_mode,
+            voice_cast=voice_cast,
+            pause_seconds=pause_seconds,
+            character_bible=character_bible,
+        )
+        if not expected_line or isinstance(tts, FakeTTSProvider):
+            return {
+                "ok": True,
+                "attempts": attempt,
+                "audio_path": str(out_path),
+                "verified": False,
+                "reason": "empty_line_or_fake_tts",
+            }
+        last_check = verify_dry_stem_pronunciation(
+            out_path,
+            expected_line=expected_line,
+            speaker=speaker,
+            style=style,
+            character_bible=character_bible,
+            backend=backend,
+        )
+        if last_check["ok"]:
+            return {"ok": True, "attempts": attempt, "verified": True, **last_check}
+
+    assert last_check is not None
+    if strict:
+        errs = "; ".join(f"{e.get('code')}: {e.get('message')}" for e in last_check.get("errors") or [])
+        raise ValueError(f"TTS dry-stem pronunciation verification failed after {attempts} attempts: {errs}")
+    return {"ok": False, "attempts": attempts, "verified": True, **last_check}

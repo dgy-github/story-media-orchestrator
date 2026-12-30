@@ -11,6 +11,7 @@ import re
 from typing import Any
 from uuid import uuid4
 
+from .atomic_io import atomic_replace_with_retry
 from .manifest import ProjectManifest, Shot
 
 FAILURE_CODES = (
@@ -63,7 +64,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
     tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     try:
         tmp.write_text(text, encoding="utf-8")
-        tmp.replace(path)
+        atomic_replace_with_retry(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 

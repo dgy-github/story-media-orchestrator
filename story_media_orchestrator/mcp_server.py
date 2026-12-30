@@ -102,10 +102,22 @@ MCP_TOOL_PROFILES: dict[str, frozenset[str] | None] = {
             "story_inject_external_asset",
             "story_run_pipeline_stage",
             "story_audit_script",
+            "story_audit_causal_graph",
             "story_rehearse_script",
+            "story_review_story",
+            "story_submit_story_review",
+            "story_verify_dry_stem",
             "story_patch_script_beat",
             "story_insert_bridge_shot",
+            "story_search_script_corpus",
+            "story_build_writing_brief",
+            "story_run_script_loop",
+            "story_run_node_loop",
             "story_lint_h3_bundle",
+            "story_production_status",
+            "story_production_run",
+            "story_autopilot_status",
+            "story_run_episode_autopilot",
         }
     ),
     "critic": frozenset(
@@ -120,13 +132,26 @@ MCP_TOOL_PROFILES: dict[str, frozenset[str] | None] = {
             "story_intervene_and_rework_shot",
             "story_lint_handoff",
             "story_audit_script",
+            "story_audit_causal_graph",
             "story_rehearse_script",
+            "story_review_story",
+            "story_submit_story_review",
+            "story_verify_dry_stem",
             "story_patch_script_beat",
             "story_insert_bridge_shot",
+            "story_search_script_corpus",
+            "story_build_writing_brief",
+            "story_run_script_loop",
+            "story_run_node_loop",
             "story_audit_speech",
             "story_verify_master",
             "story_finalize_pipeline",
             "story_package_delivery",
+            "story_production_status",
+            "story_production_decision",
+            "story_autopilot_status",
+            "story_audit_episode_voiceprints",
+            "story_run_isolated_candidate_rework",
         }
     ),
     "core": frozenset(
@@ -143,14 +168,29 @@ MCP_TOOL_PROFILES: dict[str, frozenset[str] | None] = {
             "story_intervene_and_rework_shot",
             "story_run_pipeline_stage",
             "story_audit_script",
+            "story_audit_causal_graph",
             "story_rehearse_script",
+            "story_review_story",
+            "story_submit_story_review",
+            "story_verify_dry_stem",
             "story_patch_script_beat",
             "story_insert_bridge_shot",
+            "story_search_script_corpus",
+            "story_build_writing_brief",
+            "story_run_script_loop",
+            "story_run_node_loop",
             "story_lint_h3_bundle",
             "story_audit_speech",
             "story_verify_master",
             "story_finalize_pipeline",
             "story_package_delivery",
+            "story_production_status",
+            "story_production_run",
+            "story_production_decision",
+            "story_autopilot_status",
+            "story_run_episode_autopilot",
+            "story_audit_episode_voiceprints",
+            "story_run_isolated_candidate_rework",
         }
     ),
 }
@@ -1059,7 +1099,8 @@ def create_mcp_server(
         description=(
             "Package a commercial delivery bundle (master MP4, optional nosub MP4, Jianying draft, cost ledger, "
             "QA summary, master verification, isolated character masters, and SHA-256 manifest). "
-            "Blocks by default if any shot is failed/unavailable."
+            "Blocks by default if any shot is failed/unavailable/unreviewed or the speech audit failed; "
+            "with require_all_passed=false the bundle is marked acceptance_status=not_accepted."
         )
     )
     def story_package_delivery(
@@ -1127,6 +1168,199 @@ def create_mcp_server(
 
     @server.tool(
         description=(
+            "Run metadata-stripped whole-episode blind story critique (catches talking-head bloat, exposition dumps, "
+            "weak opening hooks, weak motivation, and TTS polyphone risks before image/video generation)."
+        )
+    )
+    def story_review_story(
+        project_dir: str,
+        strict: bool = False,
+    ) -> dict[str, Any]:
+        from .story_critic import review_episode_story
+
+        return review_episode_story(project_dir, strict=strict)
+
+    @server.tool(
+        description=(
+            "Persist an interactive Antigravity or Codex blind story review verdict bound to story_sha256."
+        )
+    )
+    def story_submit_story_review(
+        project_dir: str,
+        verdict: dict[str, Any],
+        reviewer: str = "antigravity",
+    ) -> dict[str, Any]:
+        from .story_critic import submit_story_review
+
+        return submit_story_review(project_dir, verdict, reviewer=reviewer)
+
+    @server.tool(
+        description=(
+            "Verify a dry TTS WAV file against its expected Mandarin line using initial/final phonetic checks before video render."
+        )
+    )
+    def story_verify_dry_stem(
+        audio_path: str,
+        expected_line: str,
+        speaker: str = "Speaker",
+        expected_gender: str | None = None,
+    ) -> dict[str, Any]:
+        from .tts import verify_dry_stem_pronunciation
+
+        return verify_dry_stem_pronunciation(
+            audio_path,
+            expected_line=expected_line,
+            speaker=speaker,
+            expected_gender=expected_gender,
+        )
+
+    @server.tool(
+        description=(
+            "Ingest local novel/script TXT/MD/JSONL materials into the ChromaDB Craft-Card vector corpus "
+            "(using DeepSeek API for structured 6-type Craft Card extraction and local fastembed/Ollama embeddings)."
+        )
+    )
+    def story_ingest_script_corpus(
+        input_path: str,
+        genre: str = "honghuang",
+        persist_dir: str = ".flywheel/chroma_corpus",
+        use_deepseek: bool = True,
+        embed_backend: str | None = None,
+        max_chunks: int = 40,
+    ) -> dict[str, Any]:
+        from .corpus_store import ingest_corpus_path
+
+        return ingest_corpus_path(
+            input_path,
+            genre=genre,
+            persist_dir=persist_dir,
+            use_deepseek=use_deepseek,
+            embed_backend=embed_backend,
+            max_chunks=max_chunks,
+        )
+
+    @server.tool(
+        description=(
+            "Search the local ChromaDB screenwriting Craft-Card corpus by narrative query, genre "
+            "(honghuang/xianxia/urban_suspense/romance), and card_type (dialogue_duel/world_hook/warmth_beat/"
+            "combat_causality/reversal_setup/character_voice) for fine-grained screenwriting inspiration."
+        )
+    )
+    def story_search_script_corpus(
+        query: str,
+        genre: str | None = None,
+        card_type: str | None = None,
+        top_k: int = 5,
+        persist_dir: str = ".flywheel/chroma_corpus",
+        embed_backend: str | None = None,
+    ) -> dict[str, Any]:
+        from .corpus_store import ScriptCorpusStore
+
+        store = ScriptCorpusStore(persist_dir=persist_dir, embed_backend=embed_backend)
+        return store.search(query, genre=genre, card_type=card_type, top_k=top_k)
+
+    @server.tool(
+        description=(
+            "Read the local ChromaDB Craft-Card vector corpus for a target scene outline and compile a "
+            "structured screenwriting brief (dialogue_duel / warmth_beat / combat_causality / character_voice "
+            "reference cards + H3 shot/reverse-shot constraints) before writing detailed shot dialogue."
+        )
+    )
+    def story_build_writing_brief(
+        scene_goal: str,
+        genre: str = "honghuang",
+        card_types: list[str] | None = None,
+        top_k_per_type: int = 2,
+        persist_dir: str = ".flywheel/chroma_corpus",
+        embed_backend: str | None = None,
+    ) -> dict[str, Any]:
+        from .corpus_store import build_screenwriting_brief
+
+        return build_screenwriting_brief(
+            scene_goal,
+            genre=genre,
+            card_types=card_types,
+            top_k_per_type=top_k_per_type,
+            persist_dir=persist_dir,
+            embed_backend=embed_backend,
+        )
+
+    @server.tool(
+        description=(
+            "Run the bounded AI Loop Engine for the fixed `script_loop` stage: reads ChromaDB Craft Cards, "
+            "plans repairs via rehearse-script, applies DeepSeek script patches/bridges iteratively, verifies "
+            "deterministic gates, and stops at `await_human_signoff` with human checkpoints (or circuit-breaks)."
+        )
+    )
+    def story_run_script_loop(
+        project_dir: str,
+        genre: str = "honghuang",
+        max_iters: int = 3,
+        min_readiness_score: int = 80,
+        use_deepseek: bool = True,
+        corpus_dir: str | None = None,
+        corpus_embed_backend: str | None = None,
+        lease_token: str | None = None,
+    ) -> dict[str, Any]:
+        from .node_loop_engine import run_script_node_loop
+
+        return run_script_node_loop(
+            project_dir,
+            genre=genre,
+            max_iters=max_iters,
+            min_readiness_score=min_readiness_score,
+            use_deepseek=use_deepseek,
+            corpus_dir=corpus_dir,
+            corpus_embed_backend=corpus_embed_backend,
+            lease_token=lease_token,
+        )
+
+    @server.tool(
+        description=(
+            "Unified dispatcher for all 4 fixed-stage AI Loop Engine nodes: `script_loop`, `keyframe_loop`, "
+            "`video_loop`, and `assembly_loop` (with Plan->Act->Verify, circuit breaker, upstream rewind to "
+            "script_loop, and lossless True-Peak auto-repair on assembly)."
+        )
+    )
+    def story_run_node_loop(
+        project_dir: str,
+        node: str = "script_loop",
+        genre: str = "honghuang",
+        max_iters: int = 2,
+        master_mp4: str | None = None,
+        profile: str = "archive",
+        use_deepseek: bool = True,
+        corpus_dir: str | None = None,
+        corpus_embed_backend: str | None = None,
+        lease_token: str | None = None,
+    ) -> dict[str, Any]:
+        from .node_loop_engine import (
+            run_assembly_node_loop,
+            run_keyframe_node_loop,
+            run_script_node_loop,
+            run_video_node_loop,
+        )
+
+        if node == "script_loop":
+            return run_script_node_loop(
+                project_dir,
+                genre=genre,
+                max_iters=max_iters,
+                use_deepseek=use_deepseek,
+                corpus_dir=corpus_dir,
+                corpus_embed_backend=corpus_embed_backend,
+                lease_token=lease_token,
+            )
+        if node == "keyframe_loop":
+            return run_keyframe_node_loop(project_dir, max_iters=max_iters)
+        if node == "video_loop":
+            return run_video_node_loop(project_dir, max_iters=max_iters)
+        if node == "assembly_loop":
+            return run_assembly_node_loop(project_dir, master_mp4=master_mp4, profile=profile, max_iters=max_iters)
+        raise ValueError(f"Unsupported node: {node}")
+
+    @server.tool(
+        description=(
             "Audit all shots in a project for pre-production script detail & shootability "
             "(abstract emotion without physical action, multi-action overload, vague VFX, peak pose as start frame, "
             "missing framing/location anchors, speech pacing) and identify failed videos that should rewind to script."
@@ -1136,6 +1370,25 @@ def create_mcp_server(
         from .script_audit import audit_project_script
 
         return audit_project_script(project_dir)
+
+    @server.tool(
+        description=(
+            "Build and audit the story causal knowledge graph ('cause before effect') across characters, props, "
+            "locations, and shots, blocking video generation when props appear unintroduced, characters/locations "
+            "teleport, or day/night transitions jump without causal bridge shots."
+        )
+    )
+    def story_audit_causal_graph(
+        project_dir: str,
+        save: bool = True,
+        strict: bool = False,
+        export_html: bool = True,
+    ) -> dict[str, Any]:
+        from .causal_graph import audit_story_causal_graph, save_story_causal_graph
+
+        if save:
+            return save_story_causal_graph(project_dir, export_html=export_html)
+        return audit_story_causal_graph(project_dir, require_explicit_graph=strict)
 
     @server.tool(
         description=(
@@ -1213,6 +1466,112 @@ def create_mcp_server(
             duration=duration,
             new_shot_id=new_shot_id,
             supervisor_id=supervisor_id,
+            lease_token=lease_token,
+        )
+
+    @server.tool(description="Inspect production tasks, version bindings and holds without consuming work.")
+    def story_production_status(project_dir: str) -> dict[str, Any]:
+        from .production_cycle import inspect
+
+        return inspect(project_dir)
+
+    @server.tool(description="Resume enabled production with an active producer lease.")
+    def story_production_run(project_dir: str, lease_token: str, stage: str = "all") -> dict[str, Any]:
+        from .production_cycle import run_cycle
+        from .supervisor import verify_takeover
+
+        if not verify_takeover(project_dir, lease_token, allowed_roles=("asset_producer",)):
+            raise PermissionError("Active producer lease required")
+        return run_cycle(project_dir, stage=stage, lease_token=lease_token)
+
+    @server.tool(description="Validate a signed decision. Execute only with an active critic lease.")
+    def story_production_decision(
+        project_dir: str,
+        ticket: dict[str, Any],
+        lease_token: str,
+        execute: bool = False,
+    ) -> dict[str, Any]:
+        from .production_decisions import apply_ticket
+        from .supervisor import verify_takeover
+
+        if not verify_takeover(project_dir, lease_token, allowed_roles=("critic",)):
+            raise PermissionError("Active critic lease required")
+        return apply_ticket(project_dir, ticket, execute=execute, lease_token=lease_token)
+
+    @server.tool(description="Inspect end-to-end episode autopilot readiness and latest report.")
+    def story_autopilot_status(project_dir: str) -> dict[str, Any]:
+        from .episode_autopilot import inspect_autopilot_status
+
+        return inspect_autopilot_status(project_dir)
+
+    @server.tool(description="Run full end-to-end automated episode pipeline (preprod, voiceprint, keyframes, video, QA, candidate rework, assembly).")
+    def story_run_episode_autopilot(
+        project_dir: str,
+        chapter_num: str = "01",
+        title: str | None = None,
+        auto_approve_verified_frames: bool = False,
+        auto_rework_candidates: bool = True,
+        max_rework_rounds: int = 2,
+        shared_ledger_dir: str | None = None,
+        assemble_master: bool = True,
+        package_delivery_dir: str | None = None,
+        client_id: str | None = None,
+        export_jianying: bool = False,
+        submit_episode_review: bool = False,
+        billing_mode: str | None = None,
+        h3_v8_direct: bool | None = None,
+        dry_run: bool = False,
+        lease_token: str | None = None,
+    ) -> dict[str, Any]:
+        from .episode_autopilot import run_episode_autopilot
+
+        return run_episode_autopilot(
+            project_dir,
+            chapter_num=chapter_num,
+            title=title,
+            auto_approve_verified_frames=auto_approve_verified_frames,
+            auto_rework_candidates=auto_rework_candidates,
+            max_rework_rounds=max_rework_rounds,
+            shared_ledger_dir=shared_ledger_dir,
+            assemble_master=assemble_master,
+            package_delivery_dir=package_delivery_dir,
+            client_id=client_id,
+            export_jianying=export_jianying,
+            submit_episode_review=submit_episode_review,
+            billing_mode=billing_mode,
+            h3_v8_direct=h3_v8_direct,
+            dry_run=dry_run,
+            lease_token=lease_token,
+        )
+
+    @server.tool(description="Audit speaker voiceprint consistency and detect cross-speaker voice collisions across a project.")
+    def story_audit_episode_voiceprints(project_dir: str) -> dict[str, Any]:
+        from .episode_autopilot import _collect_voiceprint_entries
+        from .manifest import ProjectManifest
+        from .voiceprint import audit_episode_voiceprints
+
+        root = Path(project_dir).resolve()
+        manifest = ProjectManifest.load(root / "project.json")
+        entries, refs = _collect_voiceprint_entries(manifest, root)
+        return audit_episode_voiceprints(entries, reference_clips=refs)
+
+    @server.tool(description="Run bounded isolated candidate rework, quantitative comparison, and atomic promotion for a failed shot.")
+    def story_run_isolated_candidate_rework(
+        project_dir: str,
+        shot_id: str,
+        max_rounds: int = 2,
+        auto_promote: bool = True,
+        shared_ledger_dir: str | None = None,
+        lease_token: str | None = None,
+    ) -> dict[str, Any]:
+        from .candidate_loop import run_isolated_candidate_rework
+
+        return run_isolated_candidate_rework(
+            project_dir,
+            shot_id,
+            max_rounds=max_rounds,
+            auto_promote=auto_promote,
+            shared_ledger_dir=shared_ledger_dir,
             lease_token=lease_token,
         )
 

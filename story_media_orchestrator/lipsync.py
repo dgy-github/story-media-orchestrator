@@ -15,10 +15,11 @@ from typing import Any, Callable
 from urllib import parse as urllib_parse, request as urllib_request
 from uuid import uuid4
 
+from .atomic_io import atomic_replace_with_retry
 from .editing import shot_has_character_presence
 
 SPEECH_DELIVERY_MODES = ("silent", "voiceover", "on_screen_dialogue")
-LIPSYNC_PROVIDERS = ("off", "http", "comfyui", "command")
+LIPSYNC_PROVIDERS = ("off", "http", "comfyui", "command", "musetalk_ssh")
 
 _VOICEOVER_SPEAKERS = frozenset(
     {"旁白", "画外音", "narrator", "os", "内心独白", "独白", "传音", "inner_monologue", "voiceover"}
@@ -27,7 +28,9 @@ _VOICEOVER_SUFFIX_RE = re.compile(
     r"(?:\(\s*(?:os|独白|内心|画外音|传音)\s*\)|（\s*(?:os|画外音|内心|独白|内心独白|传音)\s*）)\s*$",
     re.IGNORECASE,
 )
-_HIDDEN_FACE_RE = re.compile(r"(?:背影|背对镜头|远景剪影|未露脸|遮挡面部|背身)")
+_HIDDEN_FACE_RE = re.compile(
+    r"(?:(?<![无不未没非])(?<!并非)(?:背影|背对镜头|远景剪影|遮挡面部|背身)|(?<![不未没非])(?<!并非)(?<!不是)未露脸)"
+)
 _CLAUSE_SPLIT_RE = re.compile(r"(?<=[。！？；，,!?;\n])")
 
 
@@ -536,6 +539,13 @@ def _append_comfy_token(path: str, token: str | None) -> str:
     return f"{path}{sep}token={urllib_parse.quote(token, safe='')}"
 
 
+def _comfy_auth_headers(token: str | None, extra: dict[str, str] | None = None) -> dict[str, str]:
+    headers = dict(extra or {})
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
 def _upload_comfy_media(
     opener: urllib_request.OpenerDirector,
     base_url: str,
@@ -564,7 +574,7 @@ def _upload_comfy_media(
         f"{base_url}{upload_path}",
         data=body,
         method="POST",
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        headers=_comfy_auth_headers(token, {"Content-Type": f"multipart/form-data; boundary={boundary}"}),
     )
     with opener.open(req, timeout=timeout) as resp:
         payload = json.loads(resp.read().decode("utf-8") or "{}")
@@ -604,6 +614,24 @@ def _extract_comfy_video_location(history_entry: dict[str, Any]) -> tuple[str, s
     return None
 
 
+def check_lipsync_nodes(base_url, token=None):
+    """Read-only ComfyUI preflight. Never submit media or start inference."""
+    base = base_url.rstrip("/")
+    url = urllib_parse.urlsplit(base)
+    if not url.hostname or url.username or url.query or url.fragment or not (
+        url.scheme == "https" or (url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1"))
+    ):
+        raise ValueError("Use HTTPS or a local ComfyUI tunnel")
+    graph = build_comfy_lipsync_workflow(video_filename="probe.mp4", audio_filename="probe.wav")
+    required = {node["class_type"] for node in graph.values()}
+    opener = urllib_request.build_opener(_NoRedirect())
+    with opener.open(base + _append_comfy_token("/object_info", token), timeout=15) as response:
+        info = json.load(response)
+    missing = sorted(required.difference(info))
+    if missing:
+        raise RuntimeError("Missing ComfyUI lip-sync nodes: " + ", ".join(missing))
+
+
 def _run_comfy_lipsync_workflow(
     base_url: str,
     vid: Path,
@@ -619,6 +647,7 @@ def _run_comfy_lipsync_workflow(
     safe_shot = re.sub(r"[^A-Za-z0-9_-]+", "_", str(shot_id or "shot")).strip("_") or "shot"
     video_name = f"lipsync_{safe_shot}_{uuid4().hex[:8]}{vid.suffix or '.mp4'}"
     audio_name = f"lipsync_{safe_shot}_{uuid4().hex[:8]}{aud.suffix or '.wav'}"
+    check_lipsync_nodes(clean_base, token)
     uploaded_video = _upload_comfy_media(
         opener,
         clean_base,
@@ -646,7 +675,7 @@ def _run_comfy_lipsync_workflow(
         f"{clean_base}{_append_comfy_token('/prompt', token)}",
         data=json.dumps({"prompt": workflow}).encode("utf-8"),
         method="POST",
-        headers={"Content-Type": "application/json"},
+        headers=_comfy_auth_headers(token, {"Content-Type": "application/json"}),
     )
     with opener.open(submit_req, timeout=timeout) as resp:
         submit_payload = json.loads(resp.read().decode("utf-8") or "{}")
@@ -658,7 +687,11 @@ def _run_comfy_lipsync_workflow(
     poll_interval = max(0.0, float(os.environ.get("STORY_LIPSYNC_COMFY_POLL_INTERVAL", "1.0")))
     for poll_idx in range(max_polls):
         hist_path = _append_comfy_token(f"/history/{urllib_parse.quote(prompt_id, safe='')}", token)
-        hist_req = urllib_request.Request(f"{clean_base}{hist_path}", method="GET")
+        hist_req = urllib_request.Request(
+            f"{clean_base}{hist_path}",
+            headers=_comfy_auth_headers(token),
+            method="GET",
+        )
         with opener.open(hist_req, timeout=timeout) as resp:
             raw_hist = json.loads(resp.read().decode("utf-8") or "{}")
         entry = raw_hist.get(prompt_id, raw_hist) if isinstance(raw_hist, dict) else {}
@@ -674,7 +707,11 @@ def _run_comfy_lipsync_workflow(
                 {"filename": fname, "subfolder": subfolder, "type": folder_type}
             )
             view_path = _append_comfy_token(f"/view?{view_query}", token)
-            view_req = urllib_request.Request(f"{clean_base}{view_path}", method="GET")
+            view_req = urllib_request.Request(
+                f"{clean_base}{view_path}",
+                headers=_comfy_auth_headers(token),
+                method="GET",
+            )
             with opener.open(view_req, timeout=timeout) as resp:
                 return resp.read()
         if poll_idx + 1 < max_polls and poll_interval > 0:
@@ -751,14 +788,18 @@ def apply_shot_lipsync(
     from .cost_ledger import check_and_record_cost
 
     project_root = Path(root)
-    check_and_record_cost(
-        manifest,
-        shot.id,
-        "lipsync",
-        provider,
-        reason="pipeline:lipsync",
-        save_path=project_root / "project.json",
-    )
+    def charge():
+        check_and_record_cost(
+            manifest,
+            shot.id,
+            "lipsync",
+            provider,
+            reason="pipeline:lipsync",
+            save_path=project_root / "project.json",
+        )
+
+    if provider != "musetalk_ssh" or callable(runner):
+        charge()
 
     tmp_out = vid.with_name(f".{vid.stem}.lipsync.{uuid4().hex[:8]}{vid.suffix or '.mp4'}")
     try:
@@ -768,6 +809,26 @@ def apply_shot_lipsync(
                 tmp_out.write_bytes(bytes(produced))
             elif isinstance(produced, (str, Path)) and Path(produced).is_file() and Path(produced).resolve() != tmp_out.resolve():
                 tmp_out.write_bytes(Path(produced).read_bytes())
+        elif provider == "musetalk_ssh":
+            from .dialogue_selection import select
+            from .musetalk_ssh import run
+            from .production_jobs import Pending
+
+            def repair(source, wav, destination):
+                charge()
+                run(source, wav, destination)
+
+            report = select(project_root, shot.id, vid, aud, tmp_out, repair)
+            shot.production_state["dialogue_selection"] = report
+            shot.scene_context["_lipsync_applied"] = False
+            shot.scene_context.pop("_lipsync_provider", None)
+            if report["decision"] == "hold":
+                raise Pending("lipsync_hold:" + ",".join(report["reasons"]))
+            if report["decision"] == "retain":
+                return vid
+            if report["decision"] == "audio_only":
+                atomic_replace_with_retry(tmp_out, vid)
+                return vid
         elif provider == "http":
             url = os.environ.get("STORY_LIPSYNC_URL", "").strip()
             if not url:
@@ -827,7 +888,7 @@ def apply_shot_lipsync(
 
         if not tmp_out.is_file() or tmp_out.stat().st_size == 0:
             raise RuntimeError(f"lip-sync backend ({provider}) produced no valid output video")
-        tmp_out.replace(vid)
+        atomic_replace_with_retry(tmp_out, vid)
     finally:
         tmp_out.unlink(missing_ok=True)
 

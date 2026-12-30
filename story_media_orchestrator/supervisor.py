@@ -13,6 +13,7 @@ from uuid import uuid4
 import json
 import wave
 
+from .atomic_io import atomic_replace_with_retry
 from .candidates import select_candidate
 from .character_bible import (
     build_consistent_image_scene,
@@ -171,7 +172,7 @@ def claim_takeover(
     tmp = lock_path.with_name(f".takeover.{uuid4().hex}.tmp")
     try:
         tmp.write_text(json.dumps(lock_data, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(lock_path)
+        atomic_replace_with_retry(tmp, lock_path)
     finally:
         tmp.unlink(missing_ok=True)
     return lock_data
@@ -558,6 +559,7 @@ def submit_quality_verdict(
     lease_token: str | None = None,
     server_flywheel_dir: str | Path | None = None,
     genre: str | None = None,
+    routing_evidence: dict | None = None,
 ) -> dict[str, Any]:
     """Record a supervisor quality verdict and resolve any pending Quality Flywheel trajectory."""
     root, manifest_path = _manifest_path(project_dir)
@@ -582,12 +584,48 @@ def submit_quality_verdict(
         round_index=len(shot.rework_history),
         genre=effective_genre,
     )
-    shot.quality_report = verdict
-    shot.review = {
+    if routing_evidence:
+        panel = routing_evidence.get("panel") or {}
+        if panel.get("referee_status"):
+            verdict["referee"] = dict(status=panel["referee_status"],
+                                      ruling=panel.get("arbitration"))
+        # Preserve explicit restrictions across save/reload without accepting a replacement verdict.
+        for field in ("prop_review_required","disputed","triage_category","rework_action","comparison","findings"):
+            if field in routing_evidence:
+                verdict[field] = routing_evidence[field]
+    review = {
         "passed": "approved",
         "warning": "needs_review",
         "failed": "rejected",
+        "held_sentinel_conflict": "held_sentinel_conflict",
     }[verdict["decision"]]
+    image_ffg_overridden = False
+    if stage == "video":
+        ov_map = (manifest.supervisor_policy or {}).get("approved_first_frame_gate_sha_overrides")
+        if isinstance(ov_map, dict):
+            ov_spec = ov_map.get(shot.id)
+            ov_sha = (
+                str(ov_spec.get("frame_sha256") or "").strip()
+                if isinstance(ov_spec, dict)
+                else str(ov_spec or "").strip()
+            )
+            img_raw = (shot.assets or {}).get("image")
+            if ov_sha and len(ov_sha) == 64 and img_raw and Path(str(img_raw)).is_file():
+                from .production_cycle import file_hash as _pc_file_hash
+                image_ffg_overridden = _pc_file_hash(img_raw) == ov_sha
+    shot.record_quality(
+        verdict,
+        stage,
+        manifest.character_bible,
+        review=review,
+        image_ffg_overridden=image_ffg_overridden,
+    )
+    if manifest.status in {"completed", "review_pending", "review_blocked"} and stage == "video":
+        if verdict["decision"] != "passed" or manifest.status != "review_pending":
+            manifest.status = ("review_blocked" if any(
+                (s.quality_report or {}).get("decision") in {"failed", "held_sentinel_conflict"}
+                for s in manifest.shots
+            ) else "review_pending")
     if verdict["decision"] == "passed" and isinstance(shot.scene_context, dict):
         shot.scene_context.pop("_relay_continuity_stale", None)
         shot.scene_context.pop("_relay_stale_upstream_shot_id", None)
@@ -656,6 +694,9 @@ def rework_single_shot(
 ) -> dict[str, Any]:
     """Regenerate only invalidated/missing assets for `shot_id` without touching sibling shots."""
     project_root = Path(root).resolve()
+    from .production_guard import existing_v8_take
+    if existing_v8_take(project_root, shot_id):
+        raise ValueError("REPAIR_CANDIDATE_REQUIRED")
     shot_idx, shot = next(
         ((i, item) for i, item in enumerate(manifest.shots, 1) if item.id == shot_id),
         (None, None),
@@ -883,6 +924,9 @@ def intervene_and_rework_shot(
 ) -> tuple[dict[str, Any], list[tuple[str, bytes, str]]]:
     """Apply surgical supervisor intervention, guard budget, run single-shot rework, and log flywheel case."""
     root, manifest_path = _manifest_path(project_dir)
+    from .production_guard import existing_v8_take
+    if existing_v8_take(root, shot_id):
+        raise ValueError("REPAIR_CANDIDATE_REQUIRED")
     verify_takeover(root, lease_token)
     clean_strategy = (strategy or "").strip()
     if clean_strategy not in _VALID_STRATEGIES:
@@ -1087,6 +1131,14 @@ def intervene_and_rework_shot(
     )
 
 
+try:
+    from .production_guard import production_guard
+except ImportError:
+    def production_guard(fn):
+        return fn
+
+
+@production_guard
 def inject_external_asset(
     project_dir: str | Path,
     shot_id: str,
@@ -1095,6 +1147,7 @@ def inject_external_asset(
     source_path: str | Path | None = None,
     content_base64: str | None = None,
     provenance: str = "external-agent",
+    shot_ids: list[str] | str | None = None,
     lease_token: str | None = None,
 ) -> dict[str, Any]:
     """Allow an external supervisor or specialized agent to inject an asset directly into a shot."""
@@ -1130,6 +1183,22 @@ def inject_external_asset(
     subdir, template = _ROLE_TO_DIR_EXT[role]
     target = root / subdir / template.format(idx=shot_idx)
     target.parent.mkdir(parents=True, exist_ok=True)
+    if role == "image" and shot.assets.get("image") and shot.assets.get("video"):
+        from .direction_gate import digest, compile_shot, input_key
+        import hashlib
+        report_file = root / "diagnostics" / "v8_runner_report.json"
+        if report_file.is_file() and digest(shot.assets["image"]) == hashlib.sha256(raw_bytes).hexdigest():
+            old = json.loads(report_file.read_text(encoding="utf-8-sig")).get("shots", {}).get(shot.id, {})
+            if (old.get("video_sha256") and old["video_sha256"] == digest(shot.assets["video"])
+                    and old.get("input_key") == input_key(shot, shot.assets["image"],
+                                                          compile_shot(shot, manifest.character_bible))):
+                return dict(shot_id=shot.id, asset_role=role, path=shot.assets["image"],
+                            artifact_ref=artifact_ref, provenance=provenance, diagnostics=shot.diagnostics,
+                            stale_downstream_shots=[], unchanged=True)
+    if role in {"image", "video"} and (root / "diagnostics/v8_runner_report.json").is_file():
+        existing = root / "videos" / (shot.id + ".mp4")
+        if existing.exists() or shot.assets.get("video"):
+            raise ValueError("REPAIR_CANDIDATE_REQUIRED: preserve existing video and first frame")
     target.write_bytes(raw_bytes)
 
     shot.assets[role] = str(target)
@@ -1211,6 +1280,7 @@ def run_pipeline_stage(
     auto_rework: bool | None = None,
     budget_limit_cny: float | None = None,
     approve_gates: bool = True,
+    shot_ids: list[str] | str | None = None,
     lease_token: str | None = None,
 ) -> dict[str, Any]:
     """Execute one or all pipeline stages under MCP supervisor governance and lease checks."""
@@ -1262,7 +1332,7 @@ def run_pipeline_stage(
                 s.error = None
     if lipsync_provider is not None:
         clean_lip = str(lipsync_provider).strip().lower()
-        if clean_lip not in {"off", "http", "comfyui", "command"}:
+        if clean_lip not in {"off", "http", "comfyui", "command", "musetalk_ssh"}:
             raise ValueError(f"unsupported lipsync_provider: {lipsync_provider!r}")
         manifest.lipsync_provider = clean_lip
     if auto_split_shots is not None:
@@ -1280,6 +1350,9 @@ def run_pipeline_stage(
             raise ValueError("budget_limit_cny must be positive")
         manifest.budget_limit_cny = float(budget_limit_cny)
 
+    from .production_cycle import enabled
+    if enabled(manifest):
+        approve_gates = False
     if approve_gates and manifest.status in {"awaiting_storyboard_review", "awaiting_asset_review"}:
         approve(manifest)
     enforce_review = False if approve_gates else manifest.review_enforced
@@ -1290,7 +1363,7 @@ def run_pipeline_stage(
     if manifest.mode == "render" and clean_stage in {"all", "video"}:
         from .project_video import build_project_video_provider, needs_video_generation
 
-        if needs_video_generation(manifest):
+        if needs_video_generation(manifest, shot_ids=shot_ids):
             video_provider_obj = build_project_video_provider(manifest, root)
 
     output = render_preview(
@@ -1299,6 +1372,8 @@ def run_pipeline_stage(
         video_provider=video_provider_obj,
         enforce_review=enforce_review,
         target_stage=clean_stage,
+        shot_ids=shot_ids,
+        lease_token=lease_token,
     )
     if approve_gates and manifest.review_enforced and output:
         manifest.approvals["assets"] = fingerprint(manifest, "assets")
@@ -1324,6 +1399,7 @@ def finalize_pipeline(
     *,
     approve_gates: bool = True,
     export_jianying: bool = True,
+    shot_ids: list[str] | str | None = None,
     lease_token: str | None = None,
 ) -> dict[str, Any]:
     """Approve pending gates, assemble final timeline without re-billing, and export Jianying draft."""
@@ -1602,6 +1678,7 @@ def cast_character_3d_from_photo(
     deidentify_traits: str | None = None,
     execute_now: bool = False,
     max_identity_similarity: float | None = None,
+    shot_ids: list[str] | str | None = None,
     lease_token: str | None = None,
 ) -> dict[str, Any]:
     """Cast a de-identified 3D bone-structure anime character master from a real photo or bind Codex output."""
@@ -1651,8 +1728,11 @@ def cast_character_3d_from_photo(
             )
             profile["biometric_audit"] = biometric_audit
         tmp = target_path.with_suffix(".png.tmp")
-        tmp.write_bytes(raw_bytes)
-        tmp.replace(target_path)
+        try:
+            tmp.write_bytes(raw_bytes)
+            atomic_replace_with_retry(tmp, target_path)
+        finally:
+            tmp.unlink(missing_ok=True)
         ArtifactRegistry(root / "artifacts").put_bytes(raw_bytes)
         profile["ref_image"] = str(target_path)
         profile["anchor_shot_id"] = f"char-{safe_file}"

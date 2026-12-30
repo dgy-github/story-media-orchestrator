@@ -1378,6 +1378,26 @@ def extract_audio_diagnostics(audio_path: str | Path | None) -> dict[str, Any]:
     }
 
 
+def native_audio_diagnostics(path):
+    """Measure the embedded H3 track without exposing local paths to the panel."""
+    import subprocess
+    import tempfile
+    from .local_media import find_ffmpeg
+
+    with tempfile.TemporaryDirectory() as tmp:
+        wave_file = Path(tmp) / "embedded.wav"
+        try:
+            subprocess.run([find_ffmpeg(), "-v", "error", "-nostdin", "-i", str(path),
+                            "-map", "0:a:0", "-vn", "-ar", "16000", "-ac", "1",
+                            "-c:a", "pcm_s16le", str(wave_file)], timeout=40, check=True, capture_output=True)
+        except (OSError, subprocess.SubprocessError):
+            return {"available": False, "reason": "embedded_audio_unavailable"}
+        measured = extract_audio_diagnostics(wave_file)
+        measured.pop("path", None)
+        measured["source"] = "embedded_video_audio"
+        return measured
+
+
 def compute_av_sync_diagnostics(
     video_diag: dict[str, Any] | None,
     audio_diag: dict[str, Any] | None,
@@ -1446,6 +1466,7 @@ def refresh_shot_diagnostics(
     audio_diag = (
         extract_audio_diagnostics(shot.assets.get("audio"))
         if shot.assets.get("audio")
+        else native_audio_diagnostics(shot.assets["video"]) if shot.assets.get("video")
         else {"available": False, "reason": "not_synthesized"}
     )
     av_sync = compute_av_sync_diagnostics(
@@ -1471,6 +1492,18 @@ def refresh_shot_diagnostics(
         stage="video" if video_diag.get("available") else "image",
         has_dialogue=bool(getattr(shot, "dialogue_lines", None)),
     )
+    # Rebuilding a contact sheet must not erase independently reviewed motion.
+    prior = shot.diagnostics or {}
+    if prior.get("direction_image") or prior.get("direction_video"):
+        from .direction_gate import digest, frame_key, video_key
+        image = shot.assets.get("image")
+        index = manifest.shots.index(shot)
+        prev = manifest.shots[index - 1] if index else None
+        if digest(image) and (prior.get("direction_image") or {}).get("key") == frame_key(shot, image):
+            bundle["direction_image"] = prior["direction_image"]
+            if (digest(shot.assets.get("video")) and (not prev or digest(prev.assets.get("video")))
+                    and (prior.get("direction_video") or {}).get("key") == video_key(shot, prev)):
+                bundle["direction_video"] = prior["direction_video"]
     shot.diagnostics = bundle
     return bundle
 
@@ -1806,3 +1839,399 @@ def mark_downstream_relay_staleness(manifest: ProjectManifest, reworked_shot_id:
             upstream_ids.add(shot.id)
             affected.append(shot.id)
     return affected
+
+
+def _shot_board_caption(shot: Shot, character_bible: Any) -> tuple[str, str, str]:
+    from .lipsync import classify_shot_speech_delivery
+
+    ctx = shot.scene_context if isinstance(shot.scene_context, dict) else {}
+    delivery = classify_shot_speech_delivery(shot, character_bible)
+    speaker = str(getattr(shot, "speaker", "") or "").strip()
+    spoken = ""
+    for line in getattr(shot, "dialogue_lines", None) or []:
+        if isinstance(line, dict):
+            spoken = str(line.get("text") or "").strip()
+            speaker = speaker or str(line.get("speaker") or "").strip()
+            if not speaker and "：" in spoken:
+                cand, _, rest = spoken.partition("：")
+                if 1 <= len(cand.strip()) <= 12:
+                    speaker = cand.strip()
+                    spoken = rest.strip()
+            if spoken:
+                break
+        elif isinstance(line, str) and line.strip():
+            spoken = line.strip()
+            break
+    if not spoken:
+        spoken = str(getattr(shot, "narration", "") or getattr(shot, "subtitle", "") or "").strip()
+    if not speaker and spoken:
+        speaker = "旁白" if delivery == "voiceover" else "Speaker"
+    if not delivery and spoken:
+        delivery = str(ctx.get("speech_delivery") or "spoken")
+    return delivery, speaker, spoken
+
+
+def generate_episode_cut_review_board(
+    project_dir: str | Path,
+    *,
+    out_path: str | Path | None = None,
+    shot_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Generate a labeled 2-column start/end frame board across an episode for cross-cut & story audit."""
+    import cv2
+    from PIL import Image, ImageDraw
+
+    root = Path(project_dir).resolve()
+    manifest = ProjectManifest.load(root / "project.json")
+    wanted = [str(s).strip() for s in (shot_ids or []) if str(s).strip()]
+    if wanted:
+        by_id = {s.id: s for s in manifest.shots}
+        selected = [by_id[sid] for sid in wanted if sid in by_id]
+    else:
+        selected = list(manifest.shots)
+    if not selected:
+        raise ValueError(f"no shots selected for cut review board in {root}")
+
+    fw, fh, hdr = 288, 162, 28
+    cell_w, cell_h = fw * 2 + 8, fh + hdr + 6
+    cols = 2 if len(selected) > 1 else 1
+    rows = (len(selected) + cols - 1) // cols
+    board = Image.new("RGB", (cols * cell_w + 16, rows * cell_h + 16), (18, 20, 26))
+    draw = ImageDraw.Draw(board)
+    font = _load_font(15)
+
+    missing_videos: list[str] = []
+    for idx, shot in enumerate(selected):
+        assets = shot.assets if isinstance(shot.assets, dict) else {}
+        vid_raw = str(assets.get("video") or assets.get("muxed_video") or "").strip()
+        img_raw = str(assets.get("image") or "").strip()
+        vid_path = Path(vid_raw) if vid_raw else None
+        img_path = Path(img_raw) if img_raw else None
+
+        pair: list[Image.Image] = []
+        if vid_path is not None and vid_path.is_file():
+            cap = cv2.VideoCapture(str(vid_path))
+            try:
+                nf = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                if nf >= 1:
+                    for pos in (int(nf * 0.12), int(nf * 0.85)):
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, min(nf - 1, max(0, pos)))
+                        ok_frame, frame = cap.read()
+                        if ok_frame and frame is not None:
+                            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                            pair.append(Image.fromarray(rgb).resize((fw, fh), Image.Resampling.LANCZOS))
+            finally:
+                cap.release()
+        if len(pair) < 2:
+            missing_videos.append(shot.id)
+            if img_path is not None and img_path.is_file():
+                with Image.open(img_path) as im:
+                    still = im.convert("RGB").resize((fw, fh), Image.Resampling.LANCZOS)
+                pair = [still.copy(), still.copy()]
+            else:
+                pair = [Image.new("RGB", (fw, fh), (44, 24, 24)), Image.new("RGB", (fw, fh), (44, 24, 24))]
+
+        delivery, speaker, spoken = _shot_board_caption(shot, manifest.character_bible)
+        r_idx, c_idx = divmod(idx, cols)
+        x0 = 8 + c_idx * cell_w
+        y0 = 8 + r_idx * cell_h
+        label = f"[{shot.id}] {delivery} | {speaker}: {spoken[:22]}" if spoken else f"[{shot.id}] {delivery}"
+        draw.text((x0 + 4, y0 + 4), label, fill=(240, 220, 150) if spoken else (170, 200, 230), font=font)
+        board.paste(pair[0], (x0, y0 + hdr))
+        board.paste(pair[1], (x0 + fw + 4, y0 + hdr))
+
+    dest = Path(out_path).resolve() if out_path else (root / "diagnostics" / "episode_cut_review_board.jpg")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    board.save(dest, quality=88)
+    return {
+        "schema": "episode-cut-review-board/v1",
+        "ok": True,
+        "output_path": str(dest),
+        "shot_count": len(selected),
+        "missing_videos": missing_videos,
+    }
+
+
+def detect_motion_comic_static_background(
+    video_path: str | Path | None,
+    *,
+    grid_rows: int = 4,
+    grid_cols: int = 4,
+    edge_shift_thresh_px: float = 2.0,
+    border_sobel_corr_thresh: float = 0.55,
+) -> dict[str, Any]:
+    """Detect motion-comic degeneration using full-span Sobel edge structural correlation."""
+    if not video_path:
+        return {"schema": "motion-comic-check/v1", "available": False, "ok": False, "reason": "invalid_input"}
+    path = Path(video_path)
+    if not path.is_file():
+        return {"schema": "motion-comic-check/v1", "available": False, "ok": False, "reason": "file_not_found"}
+
+    import cv2
+    import math
+    import numpy as np
+
+    with _open_video_capture(path) as cap:
+        if not cap.isOpened():
+            return {"schema": "motion-comic-check/v1", "available": False, "ok": False, "reason": "cannot_open_video"}
+        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if frame_count < 4:
+            return {"schema": "motion-comic-check/v1", "available": False, "ok": False, "reason": "too_few_frames"}
+
+        idx0 = max(0, min(frame_count - 1, int(round(frame_count * 0.10))))
+        idx1 = max(0, min(frame_count - 1, int(round(frame_count * 0.90))))
+        if idx1 <= idx0:
+            idx1 = min(frame_count - 1, idx0 + 1)
+        pil0 = _read_video_frame_rgb(cap, idx0)
+        pil1 = _read_video_frame_rgb(cap, idx1)
+
+    if pil0 is None or pil1 is None:
+        return {"schema": "motion-comic-check/v1", "available": False, "ok": False, "reason": "unreadable_frames"}
+
+    g0 = np.asarray(pil0.convert("L").resize((320, 180)), dtype=np.float32)
+    g1 = np.asarray(pil1.convert("L").resize((320, 180)), dtype=np.float32)
+
+    def _sobel_mag(gray: np.ndarray) -> np.ndarray:
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        return cv2.magnitude(gx, gy)
+
+    s0 = _sobel_mag(g0)
+    s1 = _sobel_mag(g1)
+    (edx, edy), _ = cv2.phaseCorrelate(s0, s1)
+    camera_shift_px = round(float(math.hypot(edx, edy)), 3)
+
+    h, w = s0.shape
+    rows = max(3, int(grid_rows))
+    cols = max(3, int(grid_cols))
+    border_corrs: list[float] = []
+    inner_corrs: list[float] = []
+    for r in range(rows):
+        y0 = (r * h) // rows
+        y1 = ((r + 1) * h) // rows
+        for c in range(cols):
+            x0 = (c * w) // cols
+            x1 = ((c + 1) * w) // cols
+            a = s0[y0:y1, x0:x1].ravel()
+            b = s1[y0:y1, x0:x1].ravel()
+            corr = float(np.dot(a, b) / (float(np.linalg.norm(a)) * float(np.linalg.norm(b)) + 1e-6))
+            if r == 0 or r == rows - 1 or c == 0 or c == cols - 1:
+                border_corrs.append(corr)
+            else:
+                inner_corrs.append(corr)
+
+    border_sobel_median = round(float(np.median(border_corrs)) if border_corrs else 0.0, 3)
+    inner_sobel_median = round(float(np.median(inner_corrs)) if inner_corrs else 0.0, 3)
+    static_border_ratio = round(
+        sum(1 for c in border_corrs if c >= border_sobel_corr_thresh) / max(1, len(border_corrs)),
+        3,
+    )
+    is_motion_comic = (camera_shift_px < edge_shift_thresh_px) and (
+        border_sobel_median >= border_sobel_corr_thresh
+    )
+    reason = (
+        "locked_camera_static_background"
+        if is_motion_comic
+        else "cinematic_camera_or_full_frame_motion"
+    )
+    return {
+        "schema": "motion-comic-check/v1",
+        "available": True,
+        "ok": not is_motion_comic,
+        "is_motion_comic": is_motion_comic,
+        "camera_shift_px": camera_shift_px,
+        "border_sobel_median": border_sobel_median,
+        "inner_sobel_median": inner_sobel_median,
+        "static_border_ratio": static_border_ratio,
+        "reason": reason,
+    }
+
+
+def detect_intra_shot_hard_cut(
+    video_path: str | Path | None,
+    *,
+    sample_step: int = 3,
+    hist_drop_thresh: float = 0.45,
+    struct_drop_thresh: float = 0.45,
+    spike_ratio_thresh: float = 2.6,
+    min_combined_jump: float = 0.36,
+) -> dict[str, Any]:
+    """Detect unintended intra-shot scene cuts or rapid multi-frame latent morph cuts."""
+    if not video_path:
+        return {"schema": "intra-shot-hard-cut/v1", "available": False, "ok": False, "reason": "invalid_input"}
+    path = Path(video_path)
+    if not path.is_file():
+        return {"schema": "intra-shot-hard-cut/v1", "available": False, "ok": False, "reason": "file_not_found"}
+
+    import cv2
+    import numpy as np
+
+    step = max(1, int(sample_step))
+    sampled: list[tuple[int, Any, Any, Any]] = []
+    fps = 24.0
+
+    with _open_video_capture(path) as cap:
+        if not cap.isOpened():
+            return {
+                "schema": "intra-shot-hard-cut/v1",
+                "available": False,
+                "ok": False,
+                "reason": "cannot_open_video",
+            }
+        raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if raw_fps > 1.0:
+            fps = raw_fps
+        frame_idx = 0
+        while True:
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                break
+            if frame_idx % step == 0:
+                small = cv2.resize(bgr, (160, 90))
+                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                if float(gray.mean()) > 2.0:
+                    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+                    hist = cv2.calcHist([hsv], [0, 1, 2], None, [12, 8, 8], [0, 180, 0, 256, 0, 256])
+                    cv2.normalize(hist, hist)
+                    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+                    zn = blur - float(blur.mean())
+                    zn_norm = float(np.linalg.norm(zn)) + 1e-6
+                    zn_vec = (zn / zn_norm).ravel()
+                    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+                    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+                    mag = cv2.magnitude(gx, gy)
+                    mag_norm = float(np.linalg.norm(mag)) + 1e-6
+                    mag_vec = (mag / mag_norm).ravel()
+                    sampled.append((frame_idx, hist, zn_vec, mag_vec))
+            frame_idx += 1
+
+    if len(sampled) < 4:
+        return {
+            "schema": "intra-shot-hard-cut/v1",
+            "available": False,
+            "ok": False,
+            "reason": "too_few_frames",
+        }
+
+    def _pair_sim(a: tuple[int, Any, Any, Any], b: tuple[int, Any, Any, Any]) -> tuple[float, float, float]:
+        hc = max(0.0, float(cv2.compareHist(a[1], b[1], cv2.HISTCMP_CORREL)))
+        zc = max(0.0, float(np.dot(a[2], b[2])))
+        mc = max(0.0, float(np.dot(a[3], b[3])))
+        sc = 0.5 * zc + 0.5 * mc
+        return hc, sc, 0.5 * hc + 0.5 * sc
+
+    def _window_pre_post_sim(pos: int, span: int = 1) -> float:
+        pre_start = max(0, pos - span - 2)
+        pre_end = max(1, pos - span)
+        post_start = min(len(sampled) - 1, pos)
+        post_end = min(len(sampled), pos + 2)
+        pre = sampled[pre_start:pre_end]
+        post = sampled[post_start:post_end]
+        if not pre or not post:
+            return 1.0
+        sims = [_pair_sim(a, b)[2] for a in pre for b in post]
+        return float(sum(sims) / len(sims))
+
+    def _is_transient_flash(pos: int) -> bool:
+        if pos <= 0 or pos + 1 >= len(sampled):
+            return False
+        _, _, neighbor_sim = _pair_sim(sampled[pos - 1], sampled[pos + 1])
+        return neighbor_sim >= 0.75
+
+    jumps_1: list[tuple[int, int, float, float, float]] = []
+    for i in range(1, len(sampled)):
+        hc, sc, sim_val = _pair_sim(sampled[i - 1], sampled[i])
+        hj = max(0.0, 1.0 - hc)
+        sj = max(0.0, 1.0 - sc)
+        comb = 0.5 * hj + 0.5 * sj
+        jumps_1.append((i, sampled[i][0], hj, sj, comb))
+
+    jumps_2: list[tuple[int, int, float, float, float]] = []
+    for i in range(2, len(sampled)):
+        hc, sc, sim_val = _pair_sim(sampled[i - 2], sampled[i])
+        hj = max(0.0, 1.0 - hc)
+        sj = max(0.0, 1.0 - sc)
+        comb = 0.5 * hj + 0.5 * sj
+        jumps_2.append((i, sampled[i][0], hj, sj, comb))
+
+    med_1 = float(np.median([x[4] for x in jumps_1])) if jumps_1 else 0.0
+    med_2 = float(np.median([x[4] for x in jumps_2])) if jumps_2 else 0.0
+    max_1 = max((x[4] for x in jumps_1), default=0.0)
+    max_2 = max((x[4] for x in jumps_2), default=0.0)
+
+    candidates: dict[int, dict[str, Any]] = {}
+
+    # 1-step sharp cut detection (catches 1-frame/3-frame cuts and suppresses brief single-frame flashes).
+    for pos, fidx, hj, sj, comb in jumps_1:
+        if _is_transient_flash(pos) or _is_transient_flash(pos - 1):
+            continue
+        pvs = _window_pre_post_sim(pos, span=1)
+        is_extreme = hj >= hist_drop_thresh and sj >= struct_drop_thresh
+        is_large_spike = comb >= min_combined_jump and comb >= max(med_1 * spike_ratio_thresh, med_1 + 0.22)
+        is_sharp_angle_spike = (
+            hj >= 0.04
+            and comb >= 0.20
+            and comb >= med_1 * spike_ratio_thresh
+            and sj >= 0.35
+            and pvs < 0.70
+        )
+        if (is_extreme or is_large_spike or is_sharp_angle_spike) and pvs < 0.78:
+            candidates[fidx] = {
+                "frame_index": int(fidx),
+                "time_sec": round(float(fidx) / fps, 3),
+                "hist_jump": round(hj, 3),
+                "struct_jump": round(sj, 3),
+                "combined_jump": round(comb, 3),
+                "pre_vs_post_sim": round(pvs, 3),
+            }
+
+    # 2-step rapid latent morph cut detection (catches 4-6 frame diffusion transitions).
+    for pos, fidx, hj, sj, comb in jumps_2:
+        if _is_transient_flash(pos) or _is_transient_flash(pos - 2):
+            continue
+        pvs = _window_pre_post_sim(pos, span=2)
+        is_morph_cut = (
+            comb >= min_combined_jump
+            and comb >= max(med_2 * 1.9, med_2 + 0.18)
+            and pvs < 0.65
+        )
+        if is_morph_cut:
+            existing = candidates.get(fidx)
+            if existing is None or comb > existing["combined_jump"]:
+                candidates[fidx] = {
+                    "frame_index": int(fidx),
+                    "time_sec": round(float(fidx) / fps, 3),
+                    "hist_jump": round(hj, 3),
+                    "struct_jump": round(sj, 3),
+                    "combined_jump": round(comb, 3),
+                    "pre_vs_post_sim": round(pvs, 3),
+                }
+
+    # Merge nearby triggers within 12 frames into the strongest cut representative.
+    sorted_cands = sorted(candidates.values(), key=lambda x: x["frame_index"])
+    merged: list[dict[str, Any]] = []
+    for item in sorted_cands:
+        if merged and (item["frame_index"] - merged[-1]["frame_index"]) <= 12:
+            if item["combined_jump"] > merged[-1]["combined_jump"]:
+                merged[-1] = item
+        else:
+            merged.append(item)
+
+    fl_hc, fl_sc, _ = _pair_sim(sampled[0], sampled[-1])
+    has_hard_cut = len(merged) > 0
+    safe_trim_end_frame = max(1, int(merged[0]["frame_index"]) - 9) if has_hard_cut else None
+
+    return {
+        "schema": "intra-shot-hard-cut/v1",
+        "available": True,
+        "ok": not has_hard_cut,
+        "has_hard_cut": has_hard_cut,
+        "cut_count": len(merged),
+        "cut_frames": merged,
+        "max_combined_jump": round(max(max_1, max_2), 3),
+        "median_combined_jump": round(med_1, 3),
+        "first_last_hist_corr": round(fl_hc, 3),
+        "first_last_struct_corr": round(fl_sc, 3),
+        "safe_trim_end_frame": safe_trim_end_frame,
+        "reason": "intra_shot_hard_cut_detected" if has_hard_cut else "continuous_single_shot",
+    }

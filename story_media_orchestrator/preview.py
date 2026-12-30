@@ -5,6 +5,7 @@ import hashlib, shutil, subprocess, wave
 from pathlib import Path
 from uuid import uuid4
 from tempfile import TemporaryDirectory
+from .atomic_io import atomic_replace_with_retry
 from .manifest import ProjectManifest
 from .tts import FakeTTSProvider, TTSProvider, synthesize_shot_audio
 from .providers import ImageProvider, TextFrameProvider, VideoProvider
@@ -33,10 +34,71 @@ from .editing import (
     validate_edit_settings,
 )
 
+_POST_KEYFRAME_CONTEXT_KEYS = frozenset(
+    {"action_contract", "v8_sentinel_verdict", "diagnostic_grid", "video_prompt"}
+)
+
+
 def _cache_key(shot, mode: str) -> str:
-    public_context = {k: v for k, v in shot.scene_context.items() if not k.startswith("_")} if shot.scene_context else {}
+    public_context = (
+        {
+            k: v
+            for k, v in shot.scene_context.items()
+            if not k.startswith("_") and k not in _POST_KEYFRAME_CONTEXT_KEYS
+        }
+        if shot.scene_context
+        else {}
+    )
     context = "\0" + json.dumps(public_context, sort_keys=True, ensure_ascii=False) if public_context else ""
     return hashlib.sha256(f"v1\0{mode}\0{shot.text}{context}".encode()).hexdigest()
+
+
+def _normalize_shot_filter(
+    manifest: ProjectManifest,
+    shot_ids: str | list[str] | set[str] | tuple[str, ...] | None,
+) -> set[str] | None:
+    if shot_ids is None:
+        return None
+    if isinstance(shot_ids, str):
+        items = [part.strip() for part in shot_ids.split(",") if part.strip()]
+    else:
+        items = [str(part).strip() for part in shot_ids if str(part).strip()]
+    if not items:
+        return None
+    known = {s.id for s in manifest.shots}
+    unknown = [sid for sid in items if sid not in known]
+    if unknown:
+        raise KeyError(unknown[0])
+    return set(items)
+
+
+def _has_verified_v8_video(root: Path, manifest: ProjectManifest, shot) -> bool:
+    assets = shot.assets if isinstance(shot.assets, dict) else {}
+    image_path = assets.get("image")
+    video_path = assets.get("video")
+    if not image_path or not video_path or not Path(image_path).is_file() or not Path(video_path).is_file():
+        return False
+    report_file = root / "diagnostics" / "v8_runner_report.json"
+    if not report_file.is_file():
+        return False
+    try:
+        report_data = json.loads(report_file.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    entry = (report_data.get("shots") or {}).get(shot.id)
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("status") not in {"OK", "SKIPPED_PASS", "PENDING_REVIEW"}:
+        return False
+    if (entry.get("sentinel") or {}).get("verdict") not in {"PASS", "SALVAGED_PASS"}:
+        return False
+    from .direction_gate import compile_shot, digest, input_key
+
+    video_sha = digest(video_path)
+    if not video_sha or entry.get("video_sha256") != video_sha:
+        return False
+    expected_input_key = input_key(shot, image_path, compile_shot(shot, manifest.character_bible))
+    return bool(entry.get("input_key") and entry.get("input_key") == expected_input_key)
 
 
 def _concat_file(path: str) -> str:
@@ -65,19 +127,50 @@ def render_preview(manifest: ProjectManifest, root: str | Path, tts: TTSProvider
                    *, max_attempts: int = 2, real_preview: bool | None = None,
                    enforce_review: bool = False,
                    critic_evaluator: object | None = None,
-                   target_stage: str = "all") -> Path | None:
+                   target_stage: str = "all",
+                   shot_ids: str | list[str] | set[str] | tuple[str, ...] | None = None,
+                   lease_token: str | None = None) -> Path | None:
     clean_stage = str(target_stage or "all").strip().lower()
     if clean_stage not in {"all", "keyframes", "tts", "video", "assemble"}:
         raise ValueError(f"unsupported target_stage: {target_stage!r}")
     execution_strategy = str(getattr(manifest, "execution_strategy", "interleaved") or "interleaved").strip().lower()
     if execution_strategy not in {"interleaved", "stage_batched"}:
         raise ValueError(f"unsupported execution_strategy: {execution_strategy!r}")
+    target_shots = _normalize_shot_filter(manifest, shot_ids)
     do_keyframes = clean_stage in {"all", "keyframes"}
     do_tts = clean_stage in {"all", "tts"}
     do_video = clean_stage in {"all", "video"}
     do_assemble = clean_stage in {"all", "assemble"}
 
     root = Path(root).resolve(); root.mkdir(parents=True, exist_ok=True)
+    from .production_cycle import enabled, run_cycle
+    managed = enabled(manifest)
+    if managed:
+        bindings = {"image": image_provider, "video": video_provider, "tts": tts}
+        result = run_cycle(
+            root,
+            stage=clean_stage,
+            manifest=manifest,
+            lease_token=lease_token,
+            providers={k: v for k, v in bindings.items() if v is not None},
+        )
+        if not result.get("ready_for_assembly") or not do_assemble:
+            return None
+        if manifest.mode != "render":
+            raise ValueError("Managed assembly requires render mode")
+        enforce_review = True
+        real_preview = True
+        do_keyframes = do_tts = do_video = False
+        clean_stage = "assemble"
+    if do_video or do_keyframes:
+        from .production_guard import existing_v8_take
+        for item in manifest.shots:
+            if target_shots is not None and item.id not in target_shots:
+                continue
+            if existing_v8_take(root, item.id):
+                if not do_video and target_shots is None and _has_verified_v8_video(root, manifest, item):
+                    continue
+                raise ValueError("REPAIR_CANDIDATE_REQUIRED: " + item.id)
     aspect_ratio = getattr(manifest, "aspect_ratio", "16:9")
     scale_mode = getattr(manifest, "scale_mode", "contain")
     alignment_mode = getattr(manifest, "alignment_mode", "pad")
@@ -100,9 +193,9 @@ def render_preview(manifest: ProjectManifest, root: str | Path, tts: TTSProvider
         getattr(manifest, "consistency_mode", "auto"),
         getattr(manifest, "style_preset", None),
     )
-    if consistency_mode != "off":
+    if consistency_mode != "off" and not managed:
         sync_character_bible(manifest, project_root=root if (root / "flywheel").is_dir() else None)
-    if getattr(manifest, "auto_split_shots", False):
+    if getattr(manifest, "auto_split_shots", False) and not managed:
         from .lipsync import split_long_dialogue_shots
 
         split_long_dialogue_shots(
@@ -128,10 +221,11 @@ def render_preview(manifest: ProjectManifest, root: str | Path, tts: TTSProvider
     audio = root / "audio"; audio.mkdir(exist_ok=True)
     try:
         if manifest.image_source in {"dashscope", "codex"} and image_provider is None and (do_keyframes or do_video):
+            filtered_shots = [s for s in manifest.shots if target_shots is None or s.id in target_shots]
             needs_image = do_keyframes and any(
                 s.cache_key != _shot_cache_key(manifest, s)
                 or not Path(s.assets.get("image", "")).is_file()
-                for s in manifest.shots
+                for s in filtered_shots
             )
             needs_end_frame = False
             if manifest.mode == "render" and (video_provider is not None or execution_strategy == "stage_batched" or do_keyframes):
@@ -142,7 +236,8 @@ def render_preview(manifest: ProjectManifest, root: str | Path, tts: TTSProvider
                     or {"dashscope", "comfyui"}
                 )
                 needs_end_frame = bool(getattr(manifest, "auto_rework", False)) or any(
-                    resolve_shot_video_route(
+                    (target_shots is None or s.id in target_shots)
+                    and resolve_shot_video_route(
                         manifest,
                         s,
                         has_first_frame=True,
@@ -205,7 +300,13 @@ def render_preview(manifest: ProjectManifest, root: str | Path, tts: TTSProvider
                 if do_tts:
                     shot_obj.assets.pop("audio", None)
                 return
-            preserved_external = {}
+            if target_shots is None and do_keyframes and not do_video and _has_verified_v8_video(root, manifest, shot_obj):
+                return
+            preserved = {}
+            if do_keyframes and not do_tts and not do_video:
+                existing_audio = shot_obj.assets.get("audio")
+                if isinstance(existing_audio, str) and existing_audio.strip() and Path(existing_audio).is_file():
+                    preserved["audio"] = existing_audio
             ctx = shot_obj.scene_context if isinstance(shot_obj.scene_context, dict) else {}
             for ext_role in ("image", "last_frame", "audio", "video"):
                 prov = ctx.get(f"_external_{ext_role}_provenance")
@@ -217,9 +318,9 @@ def render_preview(manifest: ProjectManifest, root: str | Path, tts: TTSProvider
                     and ext_path.strip()
                     and Path(ext_path).is_file()
                 ):
-                    preserved_external[ext_role] = ext_path
+                    preserved[ext_role] = ext_path
             shot_obj.assets.clear()
-            shot_obj.assets.update(preserved_external)
+            shot_obj.assets.update(preserved)
             shot_obj.image_task.clear()
 
     def _probe_audio_duration(audio_file: Path | str | None, fallback: float) -> float:
@@ -262,6 +363,8 @@ def render_preview(manifest: ProjectManifest, root: str | Path, tts: TTSProvider
 
     if execution_strategy == "interleaved" and clean_stage == "all":
         for i, shot in enumerate(manifest.shots, 1):
+            if target_shots is not None and shot.id not in target_shots:
+                continue
             if (relay_tails or auto_rework) and i > 1:
                 from .frame_decomposer import apply_tail_frame_relay
                 apply_tail_frame_relay(manifest, root, manifest.shots[i - 2], shot)
@@ -473,6 +576,8 @@ def render_preview(manifest: ProjectManifest, root: str | Path, tts: TTSProvider
         # Stage-batched execution: complete all offline/free keyframes (+ end frames) and TTS before cloud video.
         if do_keyframes or do_tts:
             for i, shot in enumerate(manifest.shots, 1):
+                if target_shots is not None and shot.id not in target_shots:
+                    continue
                 if do_keyframes and (relay_tails or auto_rework) and i > 1:
                     from .frame_decomposer import apply_tail_frame_relay
                     apply_tail_frame_relay(manifest, root, manifest.shots[i - 2], shot)
@@ -627,6 +732,8 @@ def render_preview(manifest: ProjectManifest, root: str | Path, tts: TTSProvider
 
         if do_video:
             for i, shot in enumerate(manifest.shots, 1):
+                if target_shots is not None and shot.id not in target_shots:
+                    continue
                 if shot.status == "failed":
                     continue
                 if do_keyframes and (relay_tails or auto_rework) and i > 1:
@@ -769,6 +876,17 @@ def render_preview(manifest: ProjectManifest, root: str | Path, tts: TTSProvider
                     raise
                 manifest.save(root / "project.json")
 
+    if target_shots is not None and clean_stage != "assemble":
+        all_ready = all(
+            (s.assets or {}).get("image")
+            and Path(str(s.assets["image"])).is_file()
+            and (s.assets or {}).get("audio")
+            and Path(str(s.assets["audio"])).is_file()
+            for s in manifest.shots
+        )
+        if not all_ready and not (clean_stage == "all" and any(s.status == "failed" for s in manifest.shots)):
+            do_assemble = False
+
     if not do_assemble:
         if any(getattr(s, "review", None) == "needs_takeover" for s in manifest.shots):
             manifest.status = "awaiting_agent_takeover"
@@ -776,6 +894,13 @@ def render_preview(manifest: ProjectManifest, root: str | Path, tts: TTSProvider
             manifest.status = "failed"
         else:
             manifest.status = f"staged:{clean_stage}"
+        manifest.save(root / "project.json")
+        return None
+    if any(getattr(s, "review", None) == "needs_takeover" for s in manifest.shots):
+        # Rework exhausted on at least one shot: hand off to the takeover queue instead of attempting
+        # assembly. No master is produced, so the assembly hard gate is never bypassed.
+        manifest.status = "awaiting_agent_takeover"
+        manifest.output = None
         manifest.save(root / "project.json")
         return None
     from .assembly_quality_gate import AssemblyQualityBlocked, assert_no_failed_shots_for_assembly
@@ -853,7 +978,7 @@ def render_preview(manifest: ProjectManifest, root: str | Path, tts: TTSProvider
                 ffmpeg,
                 manifest.shots,
                 segment_directory.name,
-                use_video_audio=manifest.mode == 'render' and manifest.tts_source == 'silent',
+                use_video_audio=not managed and manifest.mode == 'render' and manifest.tts_source == 'silent',
                 sample_rate=44100 if use_stereo else 16000,
                 channels=2 if use_stereo else 1,
             )
@@ -944,7 +1069,7 @@ def render_preview(manifest: ProjectManifest, root: str | Path, tts: TTSProvider
                 capture_output=True,
                 cwd=str(root),
             )
-            temporary_output.replace(output)
+            atomic_replace_with_retry(temporary_output, output)
         except (OSError, subprocess.SubprocessError) as exc:
             manifest.status = "failed"
             manifest.error = f"assembly failed: {type(exc).__name__}: {exc}"

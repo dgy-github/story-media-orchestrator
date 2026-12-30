@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from .adapters import StoryVideoAdapter
+from .atomic_io import atomic_replace_with_retry
 from .config import ModelConfig
 from .registry import ArtifactRegistry
 from .runtime import _import_from_root
@@ -90,10 +91,13 @@ def validate_video_options(options):
         raise ValueError('video disable_fl2v_span_gate must be boolean')
 
 
-def needs_video_generation(manifest):
-    from .preview import _shot_cache_key
+def needs_video_generation(manifest, shot_ids=None):
+    from .preview import _normalize_shot_filter, _shot_cache_key
+    target_shots = _normalize_shot_filter(manifest, shot_ids)
     total = len(manifest.shots)
     for idx, shot in enumerate(manifest.shots):
+        if target_shots is not None and shot.id not in target_shots:
+            continue
         if (shot.status not in {'generated', 'done'}
                 or shot.cache_key not in {_shot_cache_key(manifest, shot), _shot_cache_key(manifest, shot, 'render')}
                 or not {'image', 'audio'} <= shot.assets.keys()
@@ -435,8 +439,11 @@ class ProjectVideoProvider:
         output = Path(output)
         output.parent.mkdir(parents=True, exist_ok=True)
         temporary = output.with_suffix('.tmp')
-        temporary.write_bytes(content)
-        temporary.replace(output)
+        try:
+            temporary.write_bytes(content)
+            atomic_replace_with_retry(temporary, output)
+        finally:
+            temporary.unlink(missing_ok=True)
         from .editing import probe_duration, resolve_elastic_shot_duration
         from .local_media import find_ffmpeg
         video_seconds = probe_duration(find_ffmpeg(), output)

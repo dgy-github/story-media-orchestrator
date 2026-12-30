@@ -706,12 +706,13 @@ def evaluate_objective_qa_flags(
                 max_sat,
             )
 
+        allow_blur = bool(thresholds.get("allow_impact_motion_blur", False))
+        min_sharp = float(vid_diag.get("sharpness_min", 999.0))
+        clip_limit = float(thresholds.get("clipping_retain_ratio", 0.45))
         if vid_diag.get("is_clipping_suspect") is True and not vid_diag.get("motion_blur_likely"):
             clip_info = vid_diag.get("clipping_suspect_frame") or {}
             retain = float(clip_info.get("sharpness_retain_ratio", 1.0))
-            clip_limit = float(thresholds.get("clipping_retain_ratio", 0.45))
             clip_mode = vid_diag.get("clipping_mode") or clip_info.get("clipping_mode")
-            allow_blur = bool(thresholds.get("allow_impact_motion_blur", False))
             if clip_mode == "sharp_topology_tear":
                 add_flag(
                     hard_fails if not allow_blur else warnings,
@@ -722,14 +723,33 @@ def evaluate_objective_qa_flags(
                     "nonrigid_tear",
                 )
             elif retain < clip_limit:
-                add_flag(
-                    warnings,
-                    "MIDSHOT_BLUR_CLIPPING",
-                    "motion",
-                    f"视频中段清晰度保留率 {retain:.2f} 低于题材阈值 {clip_limit:.2f}，疑似重影或糊帧崩坏",
-                    retain,
-                    clip_limit,
-                )
+                if retain < min(0.30, clip_limit * 0.70) and min_sharp < 35.0:
+                    add_flag(
+                        hard_fails,
+                        "SEVERE_MIDSHOT_MUSH",
+                        "motion",
+                        f"视频中段严重糊帧退化（清晰度保留率 {retain:.2f}，最低锐度 {min_sharp:.1f} < 35.0），疑似穿模或画面崩塌不可用",
+                        retain,
+                        0.30,
+                    )
+                else:
+                    add_flag(
+                        warnings,
+                        "MIDSHOT_BLUR_CLIPPING",
+                        "motion",
+                        f"视频中段清晰度保留率 {retain:.2f} 低于题材阈值 {clip_limit:.2f}，疑似重影或糊帧崩坏",
+                        retain,
+                        clip_limit,
+                    )
+        elif not vid_diag.get("is_clipping_suspect") and min_sharp < 20.0 and float(vid_diag.get("sharpness_avg", 100.0)) >= 45.0 and not allow_blur:
+            add_flag(
+                hard_fails,
+                "SEVERE_MIDSHOT_MUSH",
+                "motion",
+                f"视频中后段最低锐度跌至 {min_sharp:.1f} (< 20.0)，画面糊化崩塌不可用",
+                min_sharp,
+                20.0,
+            )
 
     if aud_diag.get("available") is True:
         clip_ratio = float(aud_diag.get("clipping_ratio", 0.0))
@@ -942,7 +962,15 @@ def build_vlm_qa_rubric_prompt(
         if isinstance(obj_qa, dict):
             flagged = list(obj_qa.get("hard_fails") or []) + list(obj_qa.get("warnings") or [])
             if flagged:
-                flag_text = "；".join(f"[{item['code']}] {item['message']}" for item in flagged[:5])
+                sanitized_items: list[str] = []
+                for item in flagged[:5]:
+                    code = str(item.get("code") or "")
+                    message = str(item.get("message") or "")
+                    if code.upper() == "SHARP_TOPOLOGY_TEAR":
+                        code = "MOTION_OR_VFX_REVIEW"
+                        message = "中段帧局部变化较高，请仅以实看画面像素为准区分正常动作/粒子特效与真实穿模"
+                    sanitized_items.append(f"[{code}] {message}")
+                flag_text = "；".join(sanitized_items)
                 lines.append(f"客观抽帧/音画预警（请重点复核）：{flag_text}")
 
     try:

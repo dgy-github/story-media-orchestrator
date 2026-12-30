@@ -7,7 +7,9 @@ from dataclasses import dataclass, field, asdict, fields
 from pathlib import Path
 from typing import Any
 
-STATES = ("planned", "generating", "generated", "assembled", "done", "partial", "awaiting_agent_takeover", "failed")
+from .atomic_io import atomic_replace_with_retry
+
+STATES = ("completed", "review_pending", "review_blocked", "planned", "generating", "generated", "assembled", "done", "partial", "awaiting_agent_takeover", "failed")
 
 
 def _strip_outer_quotes(text: str) -> str:
@@ -135,6 +137,62 @@ class Shot:
     quality_report: dict[str, Any] = field(default_factory=dict)
     diagnostics: dict[str, Any] = field(default_factory=dict)
     rework_history: list[dict[str, Any]] = field(default_factory=list)
+    quality_by_stage: dict[str, dict[str, Any]] = field(default_factory=dict)
+    production_state: dict[str, Any] = field(default_factory=dict)
+
+    def stage_report(self, stage):
+        current = self.quality_report or {}
+        if not current.get("stage") or current["stage"] == stage:
+            return current
+        return (self.quality_by_stage.get(stage) or {}).get("report") or {}
+
+    def record_quality(self, verdict, stage, bible, *, review=None, image_ffg_overridden=False):
+        """Keep independent evidence. Never promote a still verdict to video approval."""
+        try:
+            from .direction_gate import compile_shot, digest, input_key
+        except ImportError:
+            compile_shot = lambda _s, _b: {}
+            digest = lambda _p: ""
+            input_key = lambda *_a, **_kw: ""
+        current = self.quality_report or {}
+        old_stage = current.get("stage")
+        if old_stage in ("image", "video"):
+            self.quality_by_stage.setdefault(old_stage, {"report": dict(current), "review": self.review})
+        image = self.assets.get("image")
+        video = self.assets.get("video")
+        data = {"report": dict(verdict), "review": review or self.review}
+        self.quality_by_stage[stage] = data
+        if stage == "image" and digest(image):
+            data["image_sha256"] = digest(image)
+        if stage == "video" and digest(image) and video:
+            data.update(input_key=input_key(self, image, compile_shot(self, bible)), video_sha256=digest(video))
+        if stage == "image" and verdict.get("decision") == "passed":
+            saved = self.quality_by_stage.get("video") or {}
+            if (current.get("decision") in {"failed", "unavailable"} and old_stage != "image"):
+                return
+            if old_stage == "video" and current.get("decision") != "passed":
+                return
+            if (saved.get("input_key") and saved.get("video_sha256")
+                    and saved.get("video_sha256") == digest(video) and digest(image)
+                    and saved["input_key"] == input_key(self, image, compile_shot(self, bible))):
+                if old_stage != "video":
+                    self.quality_report = dict(saved["report"])
+                    self.review = saved["review"]
+                return
+            if old_stage == "video" and video and not saved.get("input_key"):
+                # Legacy evidence has no media binding. Keep its state, never upgrade it.
+                return
+        if stage == "video" and verdict.get("decision") == "passed" and not image_ffg_overridden:
+            still = self.quality_by_stage.get("image") or {}
+            if (still.get("report") or {}).get("decision") in {"failed", "unavailable"}:
+                self.quality_report = dict(still["report"])
+                self.review = still.get("review") or (
+                    "rejected" if (still.get("report") or {}).get("decision") == "failed" else self.review
+                )
+                return
+        self.quality_report = verdict
+        if review is not None:
+            self.review = review
 
 @dataclass
 class ProjectManifest:
@@ -188,20 +246,30 @@ class ProjectManifest:
 
     def save(self, path: str | Path) -> None:
         target = Path(path); target.parent.mkdir(parents=True, exist_ok=True)
+        payload = asdict(self)
+        try:
+            from .review_control import check_manifest
+            check_manifest(target, payload)
+        except ImportError:
+            pass
         temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
         try:
-            temporary.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
-            temporary.replace(target)
+            temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_replace_with_retry(temporary, target)
+            object.__setattr__(self, "_project_root", target.resolve().parent)
         finally:
             temporary.unlink(missing_ok=True)
 
     @classmethod
     def load(cls, path: str | Path) -> "ProjectManifest":
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        resolved = Path(path).resolve()
+        data = json.loads(resolved.read_text(encoding="utf-8"))
         shot_keys = {f.name for f in fields(Shot)}
         manifest_keys = {f.name for f in fields(cls)}
         data["shots"] = [Shot(**{k: v for k, v in shot.items() if k in shot_keys}) for shot in data.get("shots", [])]
-        return cls(**{k: v for k, v in data.items() if k in manifest_keys})
+        obj = cls(**{k: v for k, v in data.items() if k in manifest_keys})
+        object.__setattr__(obj, "_project_root", resolved.parent)
+        return obj
 
     @classmethod
     def create(

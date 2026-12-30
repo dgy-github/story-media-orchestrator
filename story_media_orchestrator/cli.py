@@ -127,8 +127,9 @@ def main(argv=None) -> int:
     doc.add_argument('--timeout', type=float, default=5.0)
     sup = sub.add_parser('supervisor')
     sup.add_argument('project')
-    sup.add_argument('action_name', nargs='?', choices=('snapshot', 'diagnose', 'flywheel'), default='snapshot')
+    sup.add_argument('action_name', nargs='?', choices=('snapshot', 'diagnose', 'inspect', 'flywheel'), default='snapshot')
     sup.add_argument('--shot', dest='supervisor_shot')
+    sup.add_argument('--all', dest='supervisor_all', action='store_true')
     sup.add_argument('--flywheel-dir')
     lhb = sub.add_parser('lint-h3-bundle')
     lhb.add_argument('bundle_dir')
@@ -153,6 +154,10 @@ def main(argv=None) -> int:
     anc.add_argument('chapter_dir')
     anc.add_argument('--mix', required=True)
     anc.add_argument('--audit')
+    anc.add_argument('--speech-audit', default=None, help='Path to speech_audit.json report')
+    anc.add_argument('--v8-report', default=None, help='Path to v8_runner_report.json')
+    anc.add_argument('--project', default=None, help='Path to project.json or project dir')
+    anc.add_argument('--require-four-state', action='store_true', help='Require quality_report.decision=passed on all shots')
     anc.add_argument('--no-verify', action='store_true')
     mw = sub.add_parser('master-web')
     mw.add_argument('source_mp4')
@@ -176,6 +181,16 @@ def main(argv=None) -> int:
     asp.add_argument('--cer-fail', type=float, default=0.45)
     asp.add_argument('--emit-mix')
     asp.add_argument('--json-out')
+    director = sub.add_parser("director-review", help="Prioritize shots and review disputed evidence")
+    director.add_argument("project")
+    director.add_argument("--chapter", default="01")
+    director.add_argument("--isolated-task")
+    director.add_argument("--corpus", action="store_true")
+    director_mode = director.add_mutually_exclusive_group()
+    director_mode.add_argument("--submit", action="store_true", help="Legacy submission disabled")
+    director_mode.add_argument("--use-astra", action="store_true", help="Explicit one-off Codex subscription request")
+    director_mode.add_argument("--record-session", help="Record version-bound local recommendations from JSON")
+    sub.add_parser('critic-status', help='Check critic configuration locally without sending any requests')
     cp = sub.add_parser('critic-panel')
     cp.add_argument('project')
     cp.add_argument('shot', nargs='?', default=None)
@@ -190,6 +205,95 @@ def main(argv=None) -> int:
     cp.add_argument('--persist', action='store_true')
     cp.add_argument('--lease-token')
     cp.add_argument('--json-out')
+    cp.add_argument('--historical', choices=('check', 'submit', 'assembly', 'supplement', 'arbitrate', 'plan'), help='One archived camera version, isolated receipt only')
+    sv = sub.add_parser('submit-verdict')
+    sv.add_argument('project')
+    sv.add_argument('shot', nargs='?', default=None)
+    sv.add_argument('--stage', choices=('storyboard', 'image', 'video', 'audio', 'final'), default='video')
+    sv.add_argument('--decision', choices=('passed', 'warning', 'failed'), default=None)
+    sv.add_argument('--scores-json', default=None)
+    sv.add_argument('--reason', default='')
+    sv.add_argument('--failure-code', default='NONE')
+    sv.add_argument('--supervisor', default='antigravity')
+    sv.add_argument('--batch', default=None)
+    sv.add_argument('--lease-token', default=None)
+    fe = sub.add_parser('finalize-episode')
+    fe.add_argument('project')
+    fe.add_argument('--submit-review', action='store_true',
+                    help='Explicitly request paid review of the assembled cut after local checks')
+    fe.add_argument('--chapter', required=True)
+    fe.add_argument('--title', required=True)
+    fe.add_argument('--stage', choices=('audit', 'assemble'), required=True)
+    fe.add_argument('--asr-model', default=os.environ.get('STORY_MEDIA_ASR_MODEL', 'small'))
+    fe.add_argument('--json-out', default=None)
+    fe.add_argument('--music-bed', help='Full chapter score for the audit stage')
+    fe.add_argument('--music-gain-db', type=float, default=-22.0)
+    continuity = sub.add_parser('audit-continuity')
+    continuity.add_argument('project')
+    continuity.add_argument('--audio', action='store_true', help='Also decode native audio and compare cuts')
+    ba = sub.add_parser('build-animatic')
+    ba.add_argument('project')
+    ba.add_argument('--out', default=None)
+    ba.add_argument('--guide-tts', choices=('edge', 'silent'), default='edge')
+    be_bench = sub.add_parser('benchmark-episode')
+    be_bench.add_argument('project')
+    be_bench.add_argument('--chapter', default='01')
+    be_bench.add_argument('--json-out', default=None)
+    direction = sub.add_parser('audit-direction', help='Inspect action and shot handoff evidence')
+    direction.add_argument('project')
+    direction.add_argument('--shot')
+    direction.add_argument('--references', action='store_true', help='Look up local directing cards for review issues')
+    direction.add_argument('--measure', action='store_true', help='Recompute camera-compensated motion locally')
+    direction.add_argument('--record', help='JSON observation for one shot, bound to reviewed media')
+    direction.add_argument('--lease-token')
+    v8h3 = sub.add_parser('v8-run-h3')
+    # Configuration inspection must not load OpenCV (changes PATH on Windows).
+    if argv is not None:
+        argv = list(argv)
+    if (sys.argv[1:] if argv is None else argv) != ['critic-status']:
+        try:
+            from .v8_h3_runner import add_v8_run_h3_arguments
+            add_v8_run_h3_arguments(v8h3, positional_project=True)
+        except ImportError:
+            pass
+    sound = sub.add_parser("review-sound", help="Offline final mix analysis and listening review")
+    sound.add_argument("project")
+    sound.add_argument("--chapter", required=True, type=int)
+    sound.add_argument("--record", help="Listening worksheet JSON exported by listen.html")
+    sound.add_argument("--apply", action="store_true", help="Reconcile full episode release gates")
+    er = sub.add_parser("review-episode", help="Inspect the edited master locally and prepare cross-cut evidence")
+    er.add_argument("project")
+    er.add_argument("--chapter", required=True)
+    er.add_argument("--supplement", action="store_true", help="Review new disputed frames only, without promotion")
+    er.add_argument("--isolated-task", help="Check a verified isolated sound repair by its full task ID, without promotion")
+    er.add_argument("--apply", action="store_true", help="Reconcile project status against current evidence")
+    er.add_argument("--submit", action="store_true", help="Explicit paid segment review using configured approved providers")
+    er.add_argument("--record-votes", default=None, help="Path to JSON mapping segment/overview task names to verified local votes")
+    er.add_argument("--supervisor", default="antigravity", help="Supervisor ID for --record-votes")
+    rs = sub.add_parser("review-story", help="Metadata-stripped whole-episode blind story review before production")
+    rs.add_argument("project")
+    rs.add_argument("--record", default=None, help="Path to JSON verdict returned by an interactive reviewer")
+    rs.add_argument("--reviewer", default="antigravity")
+    rs.add_argument("--strict", action="store_true")
+    rs.add_argument("--json-out", default=None)
+    vt = sub.add_parser("verify-tts", help="Verify Mandarin phoneme pronunciation of a dry TTS WAV before video render")
+    vt.add_argument("audio")
+    vt.add_argument("--expected-line", required=True)
+    vt.add_argument("--speaker", default="Speaker")
+    vt.add_argument("--gender", default=None)
+    vt.add_argument("--json-out", default=None)
+    decide = sub.add_parser('compile-decisions', help='Offline version-bound review and isolated cut previews')
+    decide.add_argument('project')
+    decide.add_argument('--findings', required=True)
+    decide.add_argument('--execute-local', action='store_true')
+    queue = sub.add_parser('series-queue', help='Discover V2 episodes and separate production from repairs')
+    queue.add_argument('series')
+    handoff = queue.add_mutually_exclusive_group()
+    handoff.add_argument('--request-review')
+    handoff.add_argument('--codex-advice')
+    queue.add_argument('--output')
+    queue.add_argument('--compact', action='store_true', help='Print short local handoff; requires --output')
+    handoff.add_argument('--ack-batch', help='Acknowledge only the exact compact change list, never a review')
     nr = sub.add_parser('nightly-run')
     nr.add_argument('project')
     nr.add_argument('--stage', choices=('image', 'video'), default='video')
@@ -221,14 +325,87 @@ def main(argv=None) -> int:
     icw.add_argument('client_id')
     icw.add_argument('project_id')
     icw.add_argument('--story', default='')
+    production = sub.add_parser('production-run')
+    production.add_argument('project')
+    production.add_argument('--stage', choices=('tts', 'keyframes', 'video', 'all'), default='all')
+    production_status = sub.add_parser('production-status')
+    production_status.add_argument('project')
+    approve_frame = sub.add_parser('production-approve-frame')
+    approve_frame.add_argument('project')
+    approve_frame.add_argument('shot')
+    approve_frame.add_argument('binding')
+    decision = sub.add_parser('production-decision')
+    decision.add_argument('project')
+    decision.add_argument('ticket')
+    decision.add_argument('--execute', action='store_true')
+    audio_fix = sub.add_parser("repair-audio", help="Audit dialogue or isolate a corrected full-shot WAV mix")
+    audio_fix.add_argument("project")
+    audio_fix.add_argument("shot_id")
+    audio_fix.add_argument("--replacement")
+    ap_run = sub.add_parser('autopilot-run', help='Run full end-to-end episode production, QA, isolated rework, assembly & delivery')
+    ap_run.add_argument('project')
+    ap_run.add_argument('--chapter', default='01')
+    ap_run.add_argument('--title', default=None)
+    ap_run.add_argument('--genre', default=None)
+    ap_run.add_argument('--auto-approve-verified-frames', action='store_true')
+    ap_run.add_argument('--voice-only', action='store_true', help='Build and verify locked dialogue without touching video')
+    ap_run.add_argument('--voice-profile', help='Local Windows voice profile JSON for locked dialogue')
+    ap_run.add_argument('--keyframes-only', action='store_true',help='Stop before video submission for first-frame inspection')
+    ap_run.add_argument('--no-auto-rework', action='store_true')
+    ap_run.add_argument('--max-rework-rounds', type=int, default=2)
+    ap_run.add_argument('--max-episode-retakes', type=int, default=6)
+    ap_run.add_argument('--no-episode-repair', action='store_true')
+    ap_run.add_argument('--max-episode-repair-rounds', type=int, default=2)
+    ap_run.add_argument('--shared-ledger-dir', default=None)
+    ap_run.add_argument('--no-assemble', action='store_true')
+    ap_run.add_argument('--delivery-dir', default=None)
+    ap_run.add_argument('--client-id', default=None)
+    ap_run.add_argument('--export-jianying', action='store_true')
+    ap_run.add_argument('--submit-episode-review', action='store_true')
+    ap_run.add_argument('--billing-mode', choices=('metered', 'subscription_rented'), default=None)
+    ap_run.add_argument('--h3-v8-direct', action='store_true', default=False)
+    ap_run.add_argument('--dry-run', action='store_true')
+    ap_run.add_argument('--lease-token', default=None)
+    ap_run.add_argument('--json-out', default=None)
+    ap_stat = sub.add_parser('autopilot-status', help='Inspect episode autopilot readiness & latest report')
+    ap_stat.add_argument('project')
+    ap_stat.add_argument('--json-out', default=None)
+    vp_cmd = sub.add_parser('voiceprint-audit', help='Audit speaker voiceprint consistency across project shots')
+    vp_cmd.add_argument('project')
+    vp_cmd.add_argument('--json-out', default=None)
+    cand_cmd = sub.add_parser('candidate-rework', help='Run isolated candidate rework, comparison, and promotion for a failed shot')
+    cand_cmd.add_argument('project')
+    cand_cmd.add_argument('shot')
+    cand_cmd.add_argument('--max-rounds', type=int, default=2)
+    cand_cmd.add_argument('--no-promote', action='store_true')
+    cand_cmd.add_argument('--shared-ledger-dir', default=None)
+    cand_cmd.add_argument('--lease-token', default=None)
+    cand_cmd.add_argument('--json-out', default=None)
     aus = sub.add_parser('audit-script')
     aus.add_argument('project')
     aus.add_argument('--json-out')
+    acg = sub.add_parser('audit-causal-graph')
+    acg.add_argument('project')
+    acg.add_argument('--save', action='store_true')
+    acg.add_argument('--strict', action='store_true')
+    acg.add_argument('--export-html')
+    acg.add_argument('--json-out')
     rhs = sub.add_parser('rehearse-script')
     rhs.add_argument('project')
     rhs.add_argument('--genre')
     rhs.add_argument('--flywheel-dir')
     rhs.add_argument('--json-out')
+    repair = sub.add_parser('repair-shot')
+    repair.add_argument('project')
+    choice = repair.add_mutually_exclusive_group(required=True)
+    choice.add_argument('--auto-review', help='Evaluate a version-bound Codex repair assessment JSON')
+    choice.add_argument('--plan')
+    choice.add_argument('--compare', help='Record version-bound before/after review JSON')
+    choice.add_argument('--retake-notes')
+    choice.add_argument('--status', action='store_true')
+    choice.add_argument('--confirm-design', help='Record explicit user approval of this reviewed design digest')
+    choice.add_argument('--promote', help='Promote a candidate_verified repair directory into the target episode')
+    repair.add_argument('--lease-token', default=None)
     psb = sub.add_parser('patch-script')
     psb.add_argument('project')
     psb.add_argument('shot')
@@ -240,7 +417,12 @@ def main(argv=None) -> int:
     psb.add_argument('--continuity')
     psb.add_argument('--narration')
     psb.add_argument('--duration', type=float)
+    psb.add_argument('--starting-pose')
+    psb.add_argument('--visible-result')
+    psb.add_argument('--handoff-state')
+    psb.add_argument('--video-prompt')
     psb.add_argument('--invalidate-audio', action='store_true')
+    psb.add_argument('--preserve-visual-assets', action='store_true')
     psb.add_argument('--reason', default='')
     psb.add_argument('--lease-token')
     ibs = sub.add_parser('insert-bridge')
@@ -255,6 +437,68 @@ def main(argv=None) -> int:
     ibs.add_argument('--duration', type=float, default=3.5)
     ibs.add_argument('--shot-id', dest='new_shot_id')
     ibs.add_argument('--lease-token')
+    cing = sub.add_parser('corpus-ingest')
+    cing.add_argument('input_path')
+    cing.add_argument('--genre', default='honghuang')
+    cing.add_argument('--persist-dir', default='.flywheel/chroma_corpus')
+    cing.add_argument('--embed-backend', default=None, choices=('fastembed', 'ollama', 'hash'))
+    cing.add_argument('--embed-model', default=None)
+    cing.add_argument('--no-llm', action='store_true')
+    cing.add_argument('--max-chunks', type=int, default=40)
+    chf = sub.add_parser('corpus-ingest-hf')
+    chf.add_argument('dataset_id')
+    chf.add_argument('--genre', default='honghuang')
+    chf.add_argument('--config', default='default')
+    chf.add_argument('--split', default='train')
+    chf.add_argument('--offset', type=int, default=0)
+    chf.add_argument('--max-rows', type=int, default=40)
+    chf.add_argument('--max-chunks', type=int, default=15)
+    chf.add_argument('--min-quotes', type=int, default=3)
+    chf.add_argument('--no-genre-filter', action='store_true')
+    chf.add_argument('--persist-dir', default='.flywheel/chroma_corpus')
+    chf.add_argument('--embed-backend', default=None, choices=('fastembed', 'ollama', 'hash'))
+    chf.add_argument('--embed-model', default=None)
+    chf.add_argument('--no-llm', action='store_true')
+    csrc = sub.add_parser('corpus-search')
+    csrc.add_argument('query')
+    csrc.add_argument('--genre', default=None)
+    csrc.add_argument('--type', dest='card_type', default=None)
+    csrc.add_argument('--top-k', type=int, default=5)
+    csrc.add_argument('--persist-dir', default='.flywheel/chroma_corpus')
+    csrc.add_argument('--embed-backend', default=None, choices=('fastembed', 'ollama', 'hash'))
+    csrc.add_argument('--embed-model', default=None)
+    cst = sub.add_parser('corpus-stats')
+    cst.add_argument('--persist-dir', default='.flywheel/chroma_corpus')
+    cst.add_argument('--embed-backend', default='hash', choices=('fastembed', 'ollama', 'hash'))
+    wbf = sub.add_parser('writing-brief')
+    wbf.add_argument('scene_goal')
+    wbf.add_argument('--genre', default='honghuang')
+    wbf.add_argument('--types', default=None)
+    wbf.add_argument('--top-k', type=int, default=2)
+    wbf.add_argument('--persist-dir', default='.flywheel/chroma_corpus')
+    wbf.add_argument('--embed-backend', default=None, choices=('fastembed', 'ollama', 'hash'))
+    wbf.add_argument('--series-ledger', default=None)
+    wbf.add_argument('--episode', default=None)
+    sbf = sub.add_parser('series-brief')
+    sbf.add_argument('ledger')
+    sbf.add_argument('--episode', required=True)
+    sau = sub.add_parser('series-audit')
+    sau.add_argument('ledger')
+    sau.add_argument('--episode', default=None)
+    sau.add_argument('--project', default=None)
+    wbf.add_argument('--embed-model', default=None)
+    rnl = sub.add_parser('run-node-loop')
+    rnl.add_argument('project')
+    rnl.add_argument('--node', default='script_loop', choices=('script_loop', 'keyframe_loop', 'video_loop', 'assembly_loop'))
+    rnl.add_argument('--genre', default='honghuang')
+    rnl.add_argument('--max-iters', type=int, default=3)
+    rnl.add_argument('--min-readiness', type=int, default=80)
+    rnl.add_argument('--master-mp4', default=None)
+    rnl.add_argument('--profile', default='archive', choices=('archive', 'web'))
+    rnl.add_argument('--corpus-dir', default=None)
+    rnl.add_argument('--embed-backend', default=None, choices=('fastembed', 'ollama', 'hash'))
+    rnl.add_argument('--no-llm', action='store_true')
+    rnl.add_argument('--lease-token')
     for name in ('run', 'resume', 'retry', 'review'):
         p = sub.add_parser(name); p.add_argument('project'); p.add_argument('shot', nargs='?')
         if name in ('run', 'resume'): p.add_argument('--mode', choices=('preview', 'render'))
@@ -289,12 +533,125 @@ def main(argv=None) -> int:
             p.add_argument('--relay-tail-frames', dest='relay_tail_frames', action='store_true', default=None)
             p.add_argument('--execution-strategy', choices=('interleaved', 'stage_batched'))
             p.add_argument('--stage', dest='target_stage', choices=('all', 'keyframes', 'tts', 'video', 'assemble'), default=None)
-            p.add_argument('--lipsync-provider', choices=('off', 'http', 'comfyui', 'command'))
+            p.add_argument('--shots', dest='shot_ids', default=None, help='Comma-separated shot IDs to process')
+            p.add_argument('--lipsync-provider', choices=('off', 'http', 'comfyui', 'command', 'musetalk_ssh'))
             p.add_argument('--auto-split-shots', dest='auto_split_shots', action='store_true', default=None)
             p.add_argument('--max-shot-seconds', dest='max_shot_seconds', type=float, default=None)
             p.add_argument('--export-jianying', action='store_true')
             p.add_argument('--edit-options', type=json.loads)
     args = parser.parse_args(argv)
+    if args.command in {'production-run', 'production-status', 'production-approve-frame', 'production-decision'}:
+        from .production_cycle import approve_frame, inspect, run_cycle
+        from .production_decisions import apply_ticket
+
+        if args.command == 'production-status':
+            payload = inspect(args.project)
+        elif args.command == 'production-decision':
+            ticket = json.loads(Path(args.ticket).read_text(encoding='utf-8-sig'))
+            payload = apply_ticket(args.project, ticket, execute=args.execute)
+        elif args.command == 'production-approve-frame':
+            payload = approve_frame(args.project, args.shot, args.binding)
+        else:
+            payload = run_cycle(args.project, stage=args.stage)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 1 if payload.get('ok') is False else 0
+    if args.command == "repair-audio":
+        from .audio_repair import repair_audio
+        result = repair_audio(args.project, args.shot_id, replacement=args.replacement)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return int(result["status"] in {"candidate_rejected", "asr_disputed", "secondary_asr_unavailable"})
+    if args.command == 'autopilot-run':
+        from .episode_autopilot import run_episode_autopilot
+
+        if int(args.max_rework_rounds) < 0:
+            raise ValueError('max-rework-rounds must be non-negative')
+        if int(args.max_episode_retakes) < 0:
+            raise ValueError('max-episode-retakes must be non-negative')
+        payload = run_episode_autopilot(
+            args.project,
+            chapter_num=args.chapter,
+            title=args.title,
+            genre=args.genre,
+            auto_approve_verified_frames=bool(args.auto_approve_verified_frames),
+            keyframes_only=args.keyframes_only,
+            voice_only=args.voice_only, voice_profile=args.voice_profile,
+            auto_rework_candidates=not bool(args.no_auto_rework),
+            max_rework_rounds=int(args.max_rework_rounds),
+            max_episode_retakes=int(args.max_episode_retakes),
+            auto_repair_episode=not bool(args.no_episode_repair),
+            max_episode_repair_rounds=int(args.max_episode_repair_rounds),
+            shared_ledger_dir=args.shared_ledger_dir,
+            assemble_master=not bool(args.no_assemble),
+            package_delivery_dir=args.delivery_dir,
+            client_id=args.client_id,
+            export_jianying=bool(args.export_jianying),
+            submit_episode_review=bool(args.submit_episode_review),
+            billing_mode=args.billing_mode,
+            h3_v8_direct=True if args.h3_v8_direct else None,
+            dry_run=bool(args.dry_run),
+            lease_token=args.lease_token,
+        )
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('ok') else 1
+    if args.command == 'autopilot-status':
+        from .episode_autopilot import inspect_autopilot_status
+
+        payload = inspect_autopilot_status(args.project)
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0
+    if args.command == 'voiceprint-audit':
+        from .episode_autopilot import _collect_voiceprint_entries
+        from .voiceprint import audit_episode_voiceprints
+
+        manifest = ProjectManifest.load(Path(args.project).resolve() / 'project.json')
+        entries, refs = _collect_voiceprint_entries(manifest, Path(args.project).resolve())
+        payload = audit_episode_voiceprints(entries, reference_clips=refs)
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('ok') else 1
+    if args.command == 'candidate-rework':
+        from .candidate_loop import run_isolated_candidate_rework
+
+        payload = run_isolated_candidate_rework(
+            args.project,
+            args.shot,
+            max_rounds=int(args.max_rounds),
+            auto_promote=not bool(args.no_promote),
+            shared_ledger_dir=args.shared_ledger_dir,
+            lease_token=args.lease_token,
+        )
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('ok') else 1
+    if args.command == "director-review":
+        from .director_decision import review
+        report = review(args.project, args.chapter, isolated_task=args.isolated_task,
+                        submit=args.submit or args.use_astra, use_astra=args.use_astra, corpus=args.corpus,
+                        session_reply=json.loads(Path(args.record_session).read_text(encoding="utf-8-sig"))
+                        if args.record_session else None)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    if args.command == 'critic-status':
+        from .critic_credentials import PROFILE, active_profile, review_model_allowed
+        from .external_critics import check_critic_channels_preflight, resolve_critic_panel_from_env
+        try:
+            panel = resolve_critic_panel_from_env()
+        except (RuntimeError, ValueError):
+            print(json.dumps({'ok': False, 'error': 'Check credentials and conflicting critic environment settings'}))
+            return 1
+        roles = [{'role': x.role, 'model': x.model, 'protocol': x.protocol, 'timeout_seconds': x.timeout,
+                  'configured': review_model_allowed(x.model) and bool(x.api_key or x.protocol == 'http_evaluator')} for x in panel if x]
+        preflight = check_critic_channels_preflight(panel[0], panel[1], probe_network=False)
+        ready = len(roles) == 2 and all(r['configured'] for r in roles) and bool(preflight.get('ok'))
+        print(json.dumps({'ok': ready, 'source': 'Windows Credential Manager' if active_profile() == PROFILE else 'environment',
+                          'critics': roles, 'preflight': preflight}, ensure_ascii=False, indent=2))
+        return 0 if ready else 1
     if args.command == 'mcp':
         from .mcp_server import main as mcp_main
         mcp_argv = ['--transport', args.transport, '--host', args.host, '--port', str(args.port), '--profile', args.profile]
@@ -327,6 +684,18 @@ def main(argv=None) -> int:
             Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
         print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
         return 0 if payload.get('ok') else 1
+    if args.command == 'build-animatic':
+        from .animatic import build_project_animatic
+        payload = build_project_animatic(args.project, out_path=args.out, guide_tts=args.guide_tts)
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0
+    if args.command == 'benchmark-episode':
+        from .genre_benchmark import evaluate_similar_genre_benchmark
+        payload = evaluate_similar_genre_benchmark(args.project, chapter_num=args.chapter, save_report=True)
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('ok') else 1
     if args.command == 'patch-script':
         from .script_audit import patch_shot_script_beat
         payload = patch_shot_script_beat(
@@ -340,7 +709,12 @@ def main(argv=None) -> int:
             continuity=args.continuity,
             narration=args.narration,
             duration=args.duration,
+            starting_pose=args.starting_pose,
+            visible_result=args.visible_result,
+            handoff_state=args.handoff_state,
+            video_prompt=args.video_prompt,
             invalidate_audio=bool(args.invalidate_audio),
+            preserve_visual_assets=bool(args.preserve_visual_assets),
             reason=args.reason,
             lease_token=args.lease_token,
         )
@@ -388,6 +762,18 @@ def main(argv=None) -> int:
             Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
         print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
         return 0 if payload.get('ok') else 1
+    if args.command == 'build-animatic':
+        from .animatic import build_project_animatic
+        payload = build_project_animatic(args.project, out_path=args.out, guide_tts=args.guide_tts)
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0
+    if args.command == 'benchmark-episode':
+        from .genre_benchmark import evaluate_similar_genre_benchmark
+        payload = evaluate_similar_genre_benchmark(args.project, chapter_num=args.chapter, save_report=True)
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('ok') else 1
     if args.command == 'patch-script':
         from .script_audit import patch_shot_script_beat
         payload = patch_shot_script_beat(
@@ -401,7 +787,12 @@ def main(argv=None) -> int:
             continuity=args.continuity,
             narration=args.narration,
             duration=args.duration,
+            starting_pose=args.starting_pose,
+            visible_result=args.visible_result,
+            handoff_state=args.handoff_state,
+            video_prompt=args.video_prompt,
             invalidate_audio=bool(args.invalidate_audio),
+            preserve_visual_assets=bool(args.preserve_visual_assets),
             reason=args.reason,
             lease_token=args.lease_token,
         )
@@ -424,12 +815,203 @@ def main(argv=None) -> int:
         )
         print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
         return 0 if report.ok else 1
+    if args.command == 'audit-direction':
+        from .direction_gate import audit, review
+        if args.record:
+            if not args.shot:
+                raise ValueError('--record requires --shot')
+            review(args.project, args.shot, json.loads(Path(args.record).read_text(encoding='utf-8-sig')), args.lease_token)
+        result = audit(args.project, args.shot, measure=args.measure)
+        if args.references:
+            from .corpus_store import ScriptCorpusStore
+            from .direction_gate import add_direction_references
+            corpus = Path(".flywheel/chroma_corpus")
+            if not (corpus / "chroma.sqlite3").is_file():
+                raise FileNotFoundError("Local directing corpus not found in current workspace")
+            add_direction_references(result, ScriptCorpusStore(persist_dir=corpus, embed_backend="fastembed"))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result['ok'] else 1
+    if args.command == 'v8-run-h3':
+        from .v8_h3_runner import execute_v8_run_h3_args
+        return execute_v8_run_h3_args(args)
+    if args.command == 'submit-verdict':
+        from .supervisor import submit_quality_verdict
+        results = []
+        if args.batch:
+            batch_raw = json.loads(Path(args.batch).read_text(encoding='utf-8-sig'))
+            if isinstance(batch_raw, dict):
+                items = [{'shot_id': k, **v} for k, v in batch_raw.items()]
+            elif isinstance(batch_raw, list):
+                items = list(batch_raw)
+            else:
+                raise SystemExit('--batch JSON must be an object mapping shot_id -> payload or a list')
+            for item in items:
+                sid = str(item['shot_id'])
+                res = submit_quality_verdict(
+                    args.project,
+                    sid,
+                    stage=str(item.get('stage') or args.stage),
+                    decision=str(item['decision']),
+                    scores=item.get('scores'),
+                    failure_code=str(item.get('failure_code') or 'NONE'),
+                    reason=str(item.get('reason') or ''),
+                    failures=item.get('failures'),
+                    supervisor_id=str(item.get('supervisor_id') or args.supervisor),
+                    lease_token=args.lease_token,
+                )
+                results.append(res)
+            payload = {'ok': True, 'count': len(results), 'results': results}
+        else:
+            if not args.shot or not args.decision:
+                raise SystemExit('submit-verdict requires either --batch or <shot> --decision')
+            scores_obj = None
+            if args.scores_json:
+                raw_sj = str(args.scores_json).strip()
+                if raw_sj.startswith('@'):
+                    scores_obj = json.loads(Path(raw_sj[1:]).read_text(encoding='utf-8-sig'))
+                else:
+                    scores_obj = json.loads(raw_sj)
+            res = submit_quality_verdict(
+                args.project,
+                args.shot,
+                stage=args.stage,
+                decision=args.decision,
+                scores=scores_obj,
+                failure_code=args.failure_code,
+                reason=args.reason,
+                supervisor_id=args.supervisor,
+                lease_token=args.lease_token,
+            )
+            payload = {'ok': True, 'count': 1, 'results': [res]}
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0
+    if args.command == 'repair-shot':
+        from .shot_repair import prepare, status, confirm, retake, promote
+        if args.auto_review:
+            from .repair_policy import decide
+            try:
+                result = decide(args.project, json.loads(Path(args.auto_review).read_text(encoding='utf-8-sig')))
+            except ValueError as exc:
+                result = dict(state="needs_review", reason=str(exc))
+        elif args.compare:
+            from .repair_comparison import record_comparison
+            result = record_comparison(args.project, json.loads(Path(args.compare).read_text(encoding="utf-8-sig")))
+        elif args.promote:
+            result = promote(args.project, args.promote, lease_token=args.lease_token)
+        elif args.plan:
+            result = prepare(args.project, json.loads(Path(args.plan).read_text(encoding='utf-8-sig')))
+        elif args.retake_notes:
+            result = retake(args.project, json.loads(Path(args.retake_notes).read_text(encoding='utf-8-sig')))
+        elif args.confirm_design:
+            result = confirm(args.project, args.confirm_design)
+        else:
+            result = status(args.project)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get('promotion_ready') or result['state'] == 'promoted' else 1
+    if args.command == 'audit-continuity':
+        from .continuity import cross_shot_state_continuity, prop_continuity, inspect_audio, recall_cases
+        from .manifest import ProjectManifest as ContinuityManifest
+        project = ContinuityManifest.load(Path(args.project) / 'project.json')
+        response = prop_continuity(project.shots)
+        cross_cont = cross_shot_state_continuity(project.shots)
+        seen_keys = {(f.get('code'), f.get('shot_id'), f.get('message')) for f in response['findings']}
+        for finding in cross_cont['findings']:
+            key = (finding.get('code'), finding.get('shot_id'), finding.get('message'))
+            if key not in seen_keys:
+                response['findings'].append(finding)
+                seen_keys.add(key)
+        response['cross_shot_continuity'] = cross_cont
+        response['verified_references'] = recall_cases(args.project, project)
+        if args.audio:
+            response['audio_boundaries'] = inspect_audio(project.shots, args.project)
+        response['ok'] = not any(f['severity'] == 'error' for f in response['findings'])
+        response['review_required'] = bool(response['findings'] or any(
+            b['flags'] for b in response.get('audio_boundaries', [])))
+        print(json.dumps(response, ensure_ascii=False, indent=2))
+        return 1 if response['review_required'] else 0
+    if args.command == 'finalize-episode':
+        if args.music_bed and args.stage != 'audit':
+            raise ValueError('Set --music-bed at audit, then assemble with the saved mix')
+        from .episode_finalizer import assemble_and_verify_episode, audit_episode_chapter
+        if args.stage == 'audit':
+            payload = audit_episode_chapter(
+                args.project,
+                chapter_num=args.chapter,
+                title=args.title,
+                asr_model=args.asr_model,
+                music_bed=args.music_bed, music_gain_db=args.music_gain_db,
+            )
+        else:
+            payload = assemble_and_verify_episode(
+                args.project,
+                chapter_num=args.chapter,
+                title=args.title,
+                require_four_state=True,
+                strict_freeze=True,
+                submit_review=args.submit_review,
+            )
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('ok') else 1
+    if args.command == 'build-animatic':
+        from .animatic import build_project_animatic
+        payload = build_project_animatic(args.project, out_path=args.out, guide_tts=args.guide_tts)
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0
+    if args.command == 'benchmark-episode':
+        from .genre_benchmark import evaluate_similar_genre_benchmark
+        payload = evaluate_similar_genre_benchmark(args.project, chapter_num=args.chapter, save_report=True)
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('ok') else 1
     if args.command == 'assemble-native-chapter':
-        from .native_assembly import assemble_native_chapter
+        from .native_assembly import (
+            assemble_native_chapter,
+            assert_current_speech_inputs,
+            assert_speech_audit_gate_for_assembly,
+            assert_v8_sentinel_and_four_state_gate_for_assembly,
+        )
         chap_dir = Path(args.chapter_dir)
         mix_data = json.loads(Path(args.mix).read_text(encoding='utf-8'))
         audit_p = Path(args.audit) if args.audit else chap_dir / 'full_9shot_audit.json'
         audit_data = json.loads(audit_p.read_text(encoding='utf-8'))
+        speech_audit_report = None
+        if getattr(args, 'speech_audit', None):
+            speech_audit_report = json.loads(Path(args.speech_audit).read_text(encoding='utf-8-sig'))
+        else:
+            for candidate in (
+                chap_dir / 'speech_audit.json',
+                chap_dir.parent / 'diagnostics' / 'speech_audit.json',
+            ):
+                if candidate.is_file():
+                    speech_audit_report = json.loads(candidate.read_text(encoding='utf-8-sig'))
+                    break
+        assert_speech_audit_gate_for_assembly(mix_data, speech_audit_report=speech_audit_report)
+
+        assert_current_speech_inputs(chap_dir, audit_data['shots'], mix_data, speech_audit_report)
+        v8_report = None
+        if getattr(args, 'v8_report', None):
+            v8_report = json.loads(Path(args.v8_report).read_text(encoding='utf-8-sig'))
+        elif (chap_dir.parent / 'diagnostics' / 'v8_runner_report.json').is_file():
+            v8_report = json.loads((chap_dir.parent / 'diagnostics' / 'v8_runner_report.json').read_text(encoding='utf-8-sig'))
+
+        manifest_obj = None
+        if getattr(args, 'project', None):
+            proj_arg = Path(args.project)
+            proj_file = proj_arg / 'project.json' if proj_arg.is_dir() else proj_arg
+            manifest_obj = ProjectManifest.load(proj_file)
+        elif (chap_dir.parent / 'project.json').is_file():
+            manifest_obj = ProjectManifest.load(chap_dir.parent / 'project.json')
+
+        assert_v8_sentinel_and_four_state_gate_for_assembly(
+            audit_data['shots'],
+            v8_runner_report=v8_report, project_root=chap_dir.parent,
+            manifest=manifest_obj,
+            require_four_state=bool(getattr(args, 'require_four_state', False)),
+        )
+
         cid = str(audit_data.get('chapter') or mix_data.get('chapter') or '01')
         res = assemble_native_chapter(
             audit_data['shots'],
@@ -439,6 +1021,12 @@ def main(argv=None) -> int:
             subtitle_cues=mix_data.get('subtitle_cues') or [],
             audio_source_override=mix_data.get('audio_source_override'),
             verify=not bool(args.no_verify),
+            audio_cuts=mix_data.get('audio_cuts'),
+            music_bed=mix_data.get('music_bed'), music_sha256=mix_data.get('music_sha256'),
+            music_gain_db=float(mix_data.get('music_gain_db', -22.0)),
+            ambience_bed=mix_data.get('ambience_bed'),
+            ambience_gain_db=float(mix_data.get('ambience_gain_db', -22.0)),
+            ambience_duck_db=float(mix_data.get('ambience_duck_db', -6.0)),
         )
         print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
         return 0
@@ -514,6 +1102,18 @@ def main(argv=None) -> int:
             Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
         print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
         return 0 if payload.get('ok') else 1
+    if args.command == 'build-animatic':
+        from .animatic import build_project_animatic
+        payload = build_project_animatic(args.project, out_path=args.out, guide_tts=args.guide_tts)
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0
+    if args.command == 'benchmark-episode':
+        from .genre_benchmark import evaluate_similar_genre_benchmark
+        payload = evaluate_similar_genre_benchmark(args.project, chapter_num=args.chapter, save_report=True)
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('ok') else 1
     if args.command == 'patch-script':
         from .script_audit import patch_shot_script_beat
         payload = patch_shot_script_beat(
@@ -527,7 +1127,12 @@ def main(argv=None) -> int:
             continuity=args.continuity,
             narration=args.narration,
             duration=args.duration,
+            starting_pose=args.starting_pose,
+            visible_result=args.visible_result,
+            handoff_state=args.handoff_state,
+            video_prompt=args.video_prompt,
             invalidate_audio=bool(args.invalidate_audio),
+            preserve_visual_assets=bool(args.preserve_visual_assets),
             reason=args.reason,
             lease_token=args.lease_token,
         )
@@ -550,6 +1155,35 @@ def main(argv=None) -> int:
         )
         print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
         return 0 if report.ok else 1
+    if args.command == 'critic-panel' and args.historical:
+        from .external_critics import review_historical_video
+        if (not args.shot or args.all_shots or args.shot_ids or args.only_pending or args.persist
+                or args.no_refresh or args.stage != 'video' or args.policy != 'escalate'
+                or args.force_tiebreaker or args.json_out or args.lease_token or args.escalate_after_reworks != 2):
+            raise ValueError("Historical review requires one shot and default panel settings")
+        try:
+            if args.historical == 'assembly':
+                from .external_critics import historical_assembly_shot
+                _, _, version = historical_assembly_shot(args.project, args.shot)
+                result = dict(ok=True, status="historical_shot_ready", shot=args.shot, version=version)
+            else:
+                mode = args.historical
+                recovery = mode if mode in ('supplement', 'arbitrate') else None
+                if mode == 'plan':
+                    from .external_critics import historical_binding
+                    try:
+                        historical_binding(Path(args.project).resolve(), args.shot, recovery='supplement')
+                        recovery = 'supplement'
+                    except ValueError as exc:
+                        if str(exc) != 'HISTORICAL_RECOVERY_MODE:arbitrate':
+                            raise
+                        recovery = 'arbitrate'
+                result = review_historical_video(args.project, args.shot,
+                    submit=mode in ('submit', 'supplement', 'arbitrate'), recovery=recovery)
+        except (ValueError, PermissionError, KeyError) as exc:
+            result = dict(ok=False, status="blocked", reason=str(exc))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["ok"] else 1
     if args.command == 'critic-panel':
         from .external_critics import run_external_critic_panel, run_project_critic_panel
         if args.all_shots or args.shot is None or args.shot_ids:
@@ -584,6 +1218,18 @@ def main(argv=None) -> int:
             Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
         print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
         return 0 if payload.get('ok') else 1
+    if args.command == 'build-animatic':
+        from .animatic import build_project_animatic
+        payload = build_project_animatic(args.project, out_path=args.out, guide_tts=args.guide_tts)
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0
+    if args.command == 'benchmark-episode':
+        from .genre_benchmark import evaluate_similar_genre_benchmark
+        payload = evaluate_similar_genre_benchmark(args.project, chapter_num=args.chapter, save_report=True)
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('ok') else 1
     if args.command == 'patch-script':
         from .script_audit import patch_shot_script_beat
         payload = patch_shot_script_beat(
@@ -597,7 +1243,12 @@ def main(argv=None) -> int:
             continuity=args.continuity,
             narration=args.narration,
             duration=args.duration,
+            starting_pose=args.starting_pose,
+            visible_result=args.visible_result,
+            handoff_state=args.handoff_state,
+            video_prompt=args.video_prompt,
             invalidate_audio=bool(args.invalidate_audio),
+            preserve_visual_assets=bool(args.preserve_visual_assets),
             reason=args.reason,
             lease_token=args.lease_token,
         )
@@ -620,6 +1271,68 @@ def main(argv=None) -> int:
         )
         print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
         return 0 if ok else 1
+    if args.command == "review-sound":
+        from .sound_review import sound_gate
+        from .episode_review import read, review_episode
+        from .supervisor import verify_takeover
+        if not 0 <= args.chapter <= 9999:
+            raise ValueError("Invalid chapter")
+        root = Path(args.project).resolve()
+        chap = root / f"chapter{args.chapter:02}"
+        if args.record or args.apply:
+            verify_takeover(root, None)
+        vote = read(Path(args.record)) if args.record else None
+        if args.record and not isinstance(vote, dict):
+            raise ValueError("Expected a listening worksheet")
+        result = sound_gate(chap, run=True, vote=vote)
+        if args.apply:
+            report = review_episode(root, args.chapter, apply=True)
+            result["episode"] = report["decision"]
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("episode", result["decision"]) == "passed" else 1
+    if args.command == "review-episode":
+        from .episode_review import record_local_votes, review_episode, review_isolated_mix
+        if args.supplement and not args.isolated_task:
+            raise ValueError("Supplement requires an isolated task")
+        if args.isolated_task:
+            if args.apply or args.record_votes:
+                raise ValueError("Isolated review cannot apply or replace votes")
+            from .episode_review import review_supplement
+            reviewer = review_supplement if args.supplement else review_isolated_mix
+            report = reviewer(args.project, args.chapter, args.isolated_task, submit=args.submit)
+        elif args.record_votes:
+            votes_doc = json.loads(Path(args.record_votes).read_text(encoding="utf-8-sig"))
+            report = record_local_votes(
+                args.project,
+                args.chapter,
+                votes_doc,
+                supervisor_id=args.supervisor,
+                apply=args.apply,
+            )
+        else:
+            report = review_episode(args.project, args.chapter, submit=args.submit, apply=args.apply)
+        print(json.dumps({k:v for k,v in report.items() if k != "results"}, ensure_ascii=False, indent=2))
+        return 0 if report["ok"] else 1
+    if args.command == 'compile-decisions':
+        from .decision_compiler import compile_decisions
+        result = compile_decisions(args.project, args.findings, execute=args.execute_local)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["ok"] else 1
+    if args.command == 'series-queue':
+        from .series_queue import series_queue
+        if args.compact or args.ack_batch:
+            from .queue_brief import compact_scan
+            if not args.output or args.request_review or args.codex_advice:
+                raise SystemExit('Compact mode needs --output and a separate scan from review writes')
+            result = compact_scan(args.series, args.output, args.ack_batch)
+            print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
+            return 0 if result['ok'] else 1
+        def read_note(path):
+            return json.loads(Path(path).read_text(encoding="utf-8-sig")) if path else None
+        result = series_queue(args.series, output=args.output, request=read_note(args.request_review),
+                              answer=read_note(args.codex_advice))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result['ok'] else 1
     if args.command == 'nightly-run':
         from .nightly_runner import run_unattended_episode
         payload = run_unattended_episode(
@@ -654,7 +1367,12 @@ def main(argv=None) -> int:
             continuity=args.continuity,
             narration=args.narration,
             duration=args.duration,
+            starting_pose=args.starting_pose,
+            visible_result=args.visible_result,
+            handoff_state=args.handoff_state,
+            video_prompt=args.video_prompt,
             invalidate_audio=bool(args.invalidate_audio),
+            preserve_visual_assets=bool(args.preserve_visual_assets),
             reason=args.reason,
             lease_token=args.lease_token,
         )
@@ -693,6 +1411,18 @@ def main(argv=None) -> int:
             Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
         print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
         return 0 if payload.get('ok') else 1
+    if args.command == 'build-animatic':
+        from .animatic import build_project_animatic
+        payload = build_project_animatic(args.project, out_path=args.out, guide_tts=args.guide_tts)
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0
+    if args.command == 'benchmark-episode':
+        from .genre_benchmark import evaluate_similar_genre_benchmark
+        payload = evaluate_similar_genre_benchmark(args.project, chapter_num=args.chapter, save_report=True)
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('ok') else 1
     if args.command == 'patch-script':
         from .script_audit import patch_shot_script_beat
         payload = patch_shot_script_beat(
@@ -706,7 +1436,12 @@ def main(argv=None) -> int:
             continuity=args.continuity,
             narration=args.narration,
             duration=args.duration,
+            starting_pose=args.starting_pose,
+            visible_result=args.visible_result,
+            handoff_state=args.handoff_state,
+            video_prompt=args.video_prompt,
             invalidate_audio=bool(args.invalidate_audio),
+            preserve_visual_assets=bool(args.preserve_visual_assets),
             reason=args.reason,
             lease_token=args.lease_token,
         )
@@ -750,6 +1485,146 @@ def main(argv=None) -> int:
             Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
         print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
         return 0 if payload.get('p0_blocking_count', 0) == 0 else 1
+    if args.command == 'review-story':
+        from .story_critic import review_episode_story, submit_story_review
+        if args.record:
+            verdict = json.loads(Path(args.record).read_text(encoding='utf-8-sig'))
+            payload = submit_story_review(args.project, verdict, reviewer=args.reviewer)
+        else:
+            payload = review_episode_story(args.project, strict=bool(args.strict))
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('ok') else 1
+    if args.command == 'verify-tts':
+        from .tts import verify_dry_stem_pronunciation
+        payload = verify_dry_stem_pronunciation(
+            args.audio,
+            expected_line=args.expected_line,
+            speaker=args.speaker,
+            expected_gender=args.gender,
+        )
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('ok') else 1
+    if args.command == 'corpus-ingest':
+        from .corpus_store import ingest_corpus_path
+        payload = ingest_corpus_path(
+            args.input_path,
+            genre=args.genre,
+            persist_dir=args.persist_dir,
+            use_deepseek=not bool(args.no_llm),
+            embed_backend=args.embed_backend,
+            embed_model=args.embed_model,
+            max_chunks=int(args.max_chunks),
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0
+    if args.command == 'corpus-ingest-hf':
+        from .corpus_store import ingest_hf_dataset
+        payload = ingest_hf_dataset(
+            args.dataset_id,
+            genre=args.genre,
+            config=args.config,
+            split=args.split,
+            offset=int(args.offset),
+            max_rows=int(args.max_rows),
+            max_chunks=int(args.max_chunks),
+            min_dialogue_quotes=int(args.min_quotes),
+            require_genre_keyword=not bool(args.no_genre_filter),
+            persist_dir=args.persist_dir,
+            use_deepseek=not bool(args.no_llm),
+            embed_backend=args.embed_backend,
+            embed_model=args.embed_model,
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0
+    if args.command == 'corpus-search':
+        from .corpus_store import ScriptCorpusStore
+        store = ScriptCorpusStore(
+            persist_dir=args.persist_dir,
+            embed_backend=args.embed_backend,
+            embed_model=args.embed_model,
+        )
+        payload = store.search(
+            args.query,
+            genre=args.genre,
+            card_type=args.card_type,
+            top_k=int(args.top_k),
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0
+    if args.command == 'corpus-stats':
+        from .corpus_store import ScriptCorpusStore
+        store = ScriptCorpusStore(persist_dir=args.persist_dir, embed_backend=args.embed_backend)
+        print(json.dumps(store.stats(), ensure_ascii=False, indent=2), flush=True)
+        return 0
+    if args.command == 'writing-brief':
+        from .corpus_store import build_screenwriting_brief
+        ctypes = [t.strip() for t in args.types.split(',') if t.strip()] if args.types else None
+        payload = build_screenwriting_brief(
+            args.scene_goal,
+            genre=args.genre,
+            card_types=ctypes,
+            top_k_per_type=int(args.top_k),
+            persist_dir=args.persist_dir,
+            embed_backend=args.embed_backend,
+            embed_model=args.embed_model,
+        )
+        if args.series_ledger and args.episode:
+            from .series_state import build_era_context_packet, load_series_ledger
+            ledger_data = load_series_ledger(args.series_ledger)
+            payload['series_era_context'] = build_era_context_packet(ledger_data, args.episode)
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0
+    if args.command == 'series-brief':
+        from .series_state import build_era_context_packet, load_series_ledger
+        ledger_data = load_series_ledger(args.ledger)
+        payload = build_era_context_packet(ledger_data, args.episode)
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0
+    if args.command == 'series-audit':
+        from .series_state import audit_reverse_timeline_anchors, load_series_ledger
+        ledger_data = load_series_ledger(args.ledger)
+        payload = audit_reverse_timeline_anchors(
+            ledger_data,
+            episode_id=args.episode,
+            project_dir=args.project,
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('ok') else 1
+    if args.command == 'run-node-loop':
+        from .node_loop_engine import (
+            run_assembly_node_loop,
+            run_keyframe_node_loop,
+            run_script_node_loop,
+            run_video_node_loop,
+        )
+        if args.node == 'script_loop':
+            payload = run_script_node_loop(
+                args.project,
+                genre=args.genre,
+                max_iters=int(args.max_iters),
+                min_readiness_score=int(args.min_readiness),
+                use_deepseek=not bool(args.no_llm),
+                corpus_dir=args.corpus_dir,
+                corpus_embed_backend=args.embed_backend,
+                lease_token=args.lease_token,
+            )
+        elif args.node == 'keyframe_loop':
+            payload = run_keyframe_node_loop(args.project, max_iters=int(args.max_iters))
+        elif args.node == 'video_loop':
+            payload = run_video_node_loop(args.project, max_iters=int(args.max_iters))
+        else:
+            payload = run_assembly_node_loop(
+                args.project,
+                master_mp4=args.master_mp4,
+                profile=args.profile,
+                max_iters=int(args.max_iters),
+            )
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('status') in {'passed', 'await_human_signoff'} else 1
     if args.command == 'patch-script':
         from .script_audit import patch_shot_script_beat
         payload = patch_shot_script_beat(
@@ -763,7 +1638,12 @@ def main(argv=None) -> int:
             continuity=args.continuity,
             narration=args.narration,
             duration=args.duration,
+            starting_pose=args.starting_pose,
+            visible_result=args.visible_result,
+            handoff_state=args.handoff_state,
+            video_prompt=args.video_prompt,
             invalidate_audio=bool(args.invalidate_audio),
+            preserve_visual_assets=bool(args.preserve_visual_assets),
             reason=args.reason,
             lease_token=args.lease_token,
         )
@@ -796,6 +1676,18 @@ def main(argv=None) -> int:
             Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
         print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
         return 0 if payload.get('ok') else 1
+    if args.command == 'build-animatic':
+        from .animatic import build_project_animatic
+        payload = build_project_animatic(args.project, out_path=args.out, guide_tts=args.guide_tts)
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0
+    if args.command == 'benchmark-episode':
+        from .genre_benchmark import evaluate_similar_genre_benchmark
+        payload = evaluate_similar_genre_benchmark(args.project, chapter_num=args.chapter, save_report=True)
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('ok') else 1
     if args.command == 'patch-script':
         from .script_audit import patch_shot_script_beat
         payload = patch_shot_script_beat(
@@ -809,7 +1701,12 @@ def main(argv=None) -> int:
             continuity=args.continuity,
             narration=args.narration,
             duration=args.duration,
+            starting_pose=args.starting_pose,
+            visible_result=args.visible_result,
+            handoff_state=args.handoff_state,
+            video_prompt=args.video_prompt,
             invalidate_audio=bool(args.invalidate_audio),
+            preserve_visual_assets=bool(args.preserve_visual_assets),
             reason=args.reason,
             lease_token=args.lease_token,
         )
@@ -832,6 +1729,32 @@ def main(argv=None) -> int:
         )
         print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
         return 0
+    if args.command == 'audit-causal-graph':
+        from .causal_graph import audit_story_causal_graph, save_story_causal_graph
+        if args.save:
+            payload = save_story_causal_graph(
+                args.project,
+                export_html=True,
+                html_out=args.export_html,
+            )
+        else:
+            payload = audit_story_causal_graph(args.project, require_explicit_graph=bool(args.strict))
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('ok') else 1
+    if args.command == 'build-animatic':
+        from .animatic import build_project_animatic
+        payload = build_project_animatic(args.project, out_path=args.out, guide_tts=args.guide_tts)
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0
+    if args.command == 'benchmark-episode':
+        from .genre_benchmark import evaluate_similar_genre_benchmark
+        payload = evaluate_similar_genre_benchmark(args.project, chapter_num=args.chapter, save_report=True)
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return 0 if payload.get('ok') else 1
     if args.command == 'audit-script':
         from .script_audit import audit_project_script
         payload = audit_project_script(args.project)
@@ -963,12 +1886,65 @@ def main(argv=None) -> int:
             print(json.dumps(get_pipeline_snapshot(project), ensure_ascii=False, indent=2), flush=True)
             return 0
         if act == 'diagnose':
-            if not args.supervisor_shot:
-                raise SystemExit('supervisor diagnose requires --shot')
             from .frame_decomposer import refresh_shot_diagnostics
+            if args.supervisor_all:
+                out = {sh.id: refresh_shot_diagnostics(manifest, project, sh.id) for sh in manifest.shots}
+                manifest.save(manifest_path)
+                print(json.dumps({"ok": True, "shot_count": len(out), "shots": list(out.keys())}, ensure_ascii=False, indent=2), flush=True)
+                return 0
+            if not args.supervisor_shot:
+                raise SystemExit('supervisor diagnose requires --shot or --all')
             diag = refresh_shot_diagnostics(manifest, project, args.supervisor_shot)
             manifest.save(manifest_path)
             print(json.dumps(diag, ensure_ascii=False, indent=2), flush=True)
+            return 0
+        if act == 'inspect':
+            from .atomic_io import atomic_write_json
+            from .supervisor import inspect_shot_bundle
+            target_shots = [sh.id for sh in manifest.shots] if args.supervisor_all else ([args.supervisor_shot] if args.supervisor_shot else [])
+            if not target_shots:
+                raise SystemExit('supervisor inspect requires --shot or --all')
+            out_dir = Path(project).resolve() / "diagnostics" / "multimodal_bundles"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            summary_rows: list[dict[str, Any]] = []
+            for sid in target_shots:
+                bundle, visuals = inspect_shot_bundle(project, sid, refresh_diagnostics=True, include_candidates=False)
+                cur = ProjectManifest.load(manifest_path)
+                sh_obj = cur.shot(sid)
+                vd = (bundle.get("diagnostics") or {}).get("video") or {}
+                bible = cur.character_bible or {}
+                char_refs: dict[str, str] = {}
+                for rc in bundle.get("resolved_characters") or []:
+                    key = str(rc.get("key") or rc.get("name") or "")
+                    prof = bible.get(key) if isinstance(bible, dict) else None
+                    ref_raw = str((prof or {}).get("ref_image") or "").strip()
+                    if ref_raw and Path(ref_raw).is_file():
+                        char_refs[key] = str(Path(ref_raw).resolve())
+                        rc["ref_image"] = char_refs[key]
+                grid_cand = (sh_obj.scene_context or {}).get("diagnostic_grid") or str(Path(project).resolve() / "diagnostics" / "video_grids" / f"{sid}_grid.png")
+                bundle["visual_assets"] = {
+                    "image": (sh_obj.assets or {}).get("image"),
+                    "last_frame": (sh_obj.assets or {}).get("last_frame"),
+                    "video": (sh_obj.assets or {}).get("video"),
+                    "video_grid": grid_cand if Path(str(grid_cand)).is_file() else None,
+                    "contact_sheet_path": vd.get("contact_sheet_path"),
+                    "anomaly_contact_sheet_path": vd.get("anomaly_contact_sheet_path"),
+                    "dense_strip_path": vd.get("dense_strip_path"),
+                    "roi_zoom_path": vd.get("roi_zoom_path"),
+                    "character_ref_images": char_refs,
+                    "attached_visual_labels": [lbl for lbl, _, _ in visuals],
+                }
+                bundle_path = out_dir / f"{sid}_bundle.json"
+                atomic_write_json(bundle_path, bundle)
+                summary_rows.append({
+                    "shot_id": sid,
+                    "bundle_path": str(bundle_path),
+                    "has_contact_sheet": bool(vd.get("contact_sheet_path") and Path(str(vd.get("contact_sheet_path"))).is_file()),
+                    "has_dense_strip": bool(vd.get("dense_strip_path") and Path(str(vd.get("dense_strip_path"))).is_file()),
+                    "has_roi_zoom": bool(vd.get("roi_zoom_path") and Path(str(vd.get("roi_zoom_path"))).is_file()),
+                    "has_video_grid": bool(bundle["visual_assets"]["video_grid"]),
+                })
+            print(json.dumps({"ok": True, "count": len(summary_rows), "bundles_dir": str(out_dir), "shots": summary_rows}, ensure_ascii=False, indent=2), flush=True)
             return 0
         if act == 'flywheel':
             from .flywheel import get_flywheel_stats, resolve_flywheel_dir
@@ -1142,7 +2118,7 @@ def main(argv=None) -> int:
     raw_lip = getattr(args, 'lipsync_provider', None) or edit_options.get('lipsync_provider')
     if raw_lip is not None:
         clean_lip = str(raw_lip).strip().lower()
-        if clean_lip not in {'off', 'http', 'comfyui', 'command'}:
+        if clean_lip not in {'off', 'http', 'comfyui', 'command', 'musetalk_ssh'}:
             raise ValueError(f'unsupported lipsync-provider: {raw_lip!r}')
         manifest.lipsync_provider = clean_lip
     raw_split = args.auto_split_shots if getattr(args, 'auto_split_shots', None) is not None else edit_options.get('auto_split_shots')
@@ -1170,14 +2146,28 @@ def main(argv=None) -> int:
             return 0
         if not args.shot: raise SystemExit('review requires a shot id')
         shot = manifest.shot(args.shot); shot.review = 'approved'; manifest.save(manifest_path); print(f'approved {args.shot}'); return 0
+    selected_shot_ids = None
+    if args.command in {'run', 'resume', 'retry'}:
+        raw_shots = []
+        if getattr(args, 'shot', None):
+            raw_shots.append(str(args.shot).strip())
+        if getattr(args, 'shot_ids', None):
+            raw_shots.extend(part.strip() for part in str(args.shot_ids).split(',') if part.strip())
+        dedup_shots = []
+        for sid in raw_shots:
+            if sid and sid not in dedup_shots:
+                manifest.shot(sid)
+                dedup_shots.append(sid)
+        selected_shot_ids = dedup_shots or None
     if args.command == 'retry':
-        if not args.shot: raise SystemExit('retry requires a shot id')
-        shot = manifest.shot(args.shot)
-        shot.status = 'planned'
-        shot.assets.clear()
-        shot.image_task.clear()
-        shot.cache_key = None
-        shot.error = None
+        if not selected_shot_ids: raise SystemExit('retry requires a shot id')
+        for sid in selected_shot_ids:
+            shot = manifest.shot(sid)
+            shot.status = 'planned'
+            shot.assets.clear()
+            shot.image_task.clear()
+            shot.cache_key = None
+            shot.error = None
     video_provider = None
     if getattr(args, 'require_review', False):
         manifest.review_enforced = True
@@ -1195,7 +2185,7 @@ def main(argv=None) -> int:
     if manifest.mode == 'render' and target_stage in {'all', 'video'}:
         from .project_video import build_project_video_provider, needs_video_generation
         try:
-            if needs_video_generation(manifest):
+            if needs_video_generation(manifest, shot_ids=selected_shot_ids):
                 video_provider = build_project_video_provider(manifest, project)
         except Exception as exc:
             manifest.status = 'failed'
@@ -1209,6 +2199,7 @@ def main(argv=None) -> int:
         real_preview=getattr(args, 'real_preview', None),
         enforce_review=enforce_review,
         target_stage=target_stage,
+        shot_ids=selected_shot_ids,
     )
     if output and (getattr(args, 'export_jianying', False) or bool(edit_options.get('export_jianying'))):
         from .jianying import export_jianying_draft

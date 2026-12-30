@@ -24,6 +24,17 @@ def _us(seconds: float) -> int:
 
 
 def _wav_duration(path: Path, fallback: float) -> float:
+    if path.suffix.lower() != ".wav":
+        try:
+            from .editing import probe_duration
+            from .local_media import find_ffmpeg
+
+            probed = probe_duration(find_ffmpeg(), path)
+            if probed and float(probed) > 0:
+                return float(probed)
+        except Exception:
+            pass
+        return fallback
     try:
         with wave.open(str(path), "rb") as wav_in:
             if wav_in.getframerate() > 0:
@@ -42,12 +53,27 @@ def _stage_asset(source: Path, dest_name: str, assets_dir: Path, copy_assets: bo
     return dest.resolve()
 
 
+def _probe_video_fps(path: Path) -> float | None:
+    try:
+        import cv2  # type: ignore
+
+        cap = cv2.VideoCapture(str(path))
+        try:
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        finally:
+            cap.release()
+        return fps if fps > 0 else None
+    except Exception:
+        return None
+
+
 def export_jianying_draft(
     manifest: Any,
     project_root: str | Path,
     output_dir: str | Path | None = None,
     *,
     copy_assets: bool = True,
+    fps: float | None = None,
 ) -> Path:
     """Create a self-contained Jianying Pro draft folder and record its path on manifest."""
     root = Path(project_root).resolve()
@@ -83,14 +109,17 @@ def export_jianying_draft(
     })
 
     cursor_seconds = 0.0
+    draft_fps: float | None = float(fps) if fps else None
     for idx, shot in enumerate(manifest.shots, 1):
         shot_dur = float(shot.duration)
         start_us = _us(cursor_seconds)
         dur_us = _us(shot_dur)
 
-        raw_video = shot.assets.get("video") if getattr(shot, "mode", "preview") == "render" else None
+        raw_video = shot.assets.get("video")
         visual_src = Path(raw_video) if raw_video and Path(raw_video).is_file() else Path(shot.assets["image"])
         is_video = bool(raw_video and Path(raw_video).is_file())
+        if is_video and draft_fps is None:
+            draft_fps = _probe_video_fps(Path(raw_video))
         visual_name = f"shot_{idx:02d}_{'video' if is_video else 'image'}{visual_src.suffix or '.png'}"
         staged_visual = _stage_asset(visual_src, visual_name, assets_dir, copy_assets)
 
@@ -262,7 +291,7 @@ def export_jianying_draft(
         "id": draft_id,
         "name": manifest.project_id,
         "version": 360000,
-        "fps": 25.0,
+        "fps": float(draft_fps or 24.0),
         "duration": total_us,
         "canvas_config": {"width": width, "height": height, "ratio": aspect_ratio},
         "platform": {"os": "windows"},

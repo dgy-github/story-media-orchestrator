@@ -15,6 +15,55 @@ import numpy as np
 
 from .h3_bundle import extract_dialogue_tags, normalize_dialogue_text
 from .local_media import find_ffmpeg
+from .mandarin_phonetics import compare_mandarin_pronunciation, to_simplified
+
+
+def dialogue_risk(expected: str, transcript: str, fail_threshold: float = 0.45):
+    """Classify transcript evidence, never assert that a recording was misread."""
+    cer, _ = compute_cer(expected, transcript)
+    pron = compare_mandarin_pronunciation(expected, transcript)
+    mandarin = bool(
+        pron.expected_norm
+        and pron.hypothesis_norm
+        and re.fullmatch(r"[\u4e00-\u9fff]+", pron.expected_norm)
+        and re.fullmatch(r"[\u4e00-\u9fff]+", pron.hypothesis_norm)
+    )
+    if cer > fail_threshold and not (mandarin and pron.homophone_only):
+        return "DIALOGUE_CER_HIGH", pron
+    # Only soften a final particle substitution when the preceding syllables agree.
+    if (
+        mandarin
+        and len(pron.expected_norm) >= 4
+        and pron.expected_norm[-1] in "啊呀啦了哇嘛"
+        and pron.hypothesis_norm[-1] in "啊呀啦了哇嘛"
+        and pron.expected_norm[-1] != pron.hypothesis_norm[-1]
+        and compare_mandarin_pronunciation(pron.expected_norm[:-1], pron.hypothesis_norm[:-1]).homophone_only
+    ):
+        return None, pron
+    if pron.severe_pronunciation_error:
+        return "DIALOGUE_PRONUNCIATION_ERROR", pron
+    return None, pron
+
+
+def recheck_transcripts(report):
+    """Re-evaluate legacy transcripts in memory without changing source reports."""
+    conflicts = []
+    for shot in report.get("shots", []):
+        if not isinstance(shot, dict) or not shot.get("expected_line") or "transcript_text" not in shot:
+            continue
+        if shot.get("expected_dialogue") is False:
+            continue
+        code, pron = dialogue_risk(shot["expected_line"], shot["transcript_text"] or "")
+        if code:
+            conflicts.append(
+                {
+                    "shot_id": shot.get("shot_id"),
+                    "code": code,
+                    "pronunciation": pron.to_dict(),
+                    "action": "verify_source_audio",
+                }
+            )
+    return conflicts
 
 SPEECH_AUDIT_SCHEMA = "speech-audit-report/v1"
 VAD_SAMPLE_RATE = 16000
@@ -97,6 +146,36 @@ class SpeechFinding:
         return out
 
 
+def is_ignorable_speech_warning(finding: SpeechFinding | dict[str, Any]) -> bool:
+    """Return True when a speech warning is pure ASR homophone noise or filtered Whisper boilerplate."""
+    if isinstance(finding, SpeechFinding):
+        code = str(finding.code or "")
+        detail = finding.detail or {}
+    elif isinstance(finding, dict):
+        code = str(finding.get("code") or "")
+        detail = finding.get("detail") or {}
+    else:
+        return False
+    if code == "DIALOGUE_CER_WARN":
+        if detail.get("homophone_only") is True:
+            return True
+        pcer = detail.get("phonetic_cer")
+        if isinstance(pcer, (int, float)) and float(pcer) <= 0.12:
+            return True
+        # Backward compatibility: legacy warning without phonetic_cer field
+        if "phonetic_cer" not in detail and detail.get("expected") and detail.get("transcript"):
+            pron = compare_mandarin_pronunciation(str(detail["expected"]), str(detail["transcript"]))
+            if not pron.hard_mismatches and pron.phonetic_cer <= 0.12:
+                return True
+    if code == "POSSIBLE_STRAY_SPEECH":
+        if detail.get("boilerplate_filtered") is True:
+            return True
+        raw_txt = str(detail.get("raw_transcript") or "").strip()
+        if raw_txt and normalize_dialogue_text(raw_txt) and not strip_whisper_boilerplate(raw_txt):
+            return True
+    return False
+
+
 @dataclass
 class ShotSpeechAudit:
     """Per-shot VAD + ASR audit outcome and aligned subtitle cues."""
@@ -111,12 +190,17 @@ class ShotSpeechAudit:
     transcript_text: str = ""
     cer: float | None = None
     char_recall: float | None = None
+    f0_hz: float | None = None
+    expected_gender: str | None = None
+    phonetic_cer: float | None = None
+    pronunciation_detail: dict[str, Any] | None = None
+    asd_report: dict[str, Any] | None = None
     subtitle_cues: list[dict[str, Any]] = field(default_factory=list)
     errors: list[SpeechFinding] = field(default_factory=list)
     warnings: list[SpeechFinding] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "shot_id": self.shot_id,
             "media_path": self.media_path,
             "expected_dialogue": self.expected_dialogue,
@@ -131,6 +215,17 @@ class ShotSpeechAudit:
             "errors": [e.to_dict() for e in self.errors],
             "warnings": [w.to_dict() for w in self.warnings],
         }
+        if self.f0_hz is not None:
+            out["f0_hz"] = self.f0_hz
+        if self.expected_gender is not None:
+            out["expected_gender"] = self.expected_gender
+        if self.phonetic_cer is not None:
+            out["phonetic_cer"] = self.phonetic_cer
+        if self.pronunciation_detail is not None:
+            out["pronunciation_detail"] = self.pronunciation_detail
+        if self.asd_report is not None:
+            out["asd_report"] = self.asd_report
+        return out
 
 
 @dataclass
@@ -145,11 +240,13 @@ class ChapterSpeechAuditReport:
     subtitle_cues: list[dict[str, Any]] = field(default_factory=list)
     error_count: int = 0
     warning_count: int = 0
+    speech_input_key: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": self.schema,
             "chapter": self.chapter,
+            "speech_input_key": self.speech_input_key,
             "ok": self.ok,
             "error_count": self.error_count,
             "warning_count": self.warning_count,
@@ -544,6 +641,267 @@ def align_clauses_to_words(
     return [(item[0], round(float(item[1]), 2), round(float(item[2]), 2)) for item in raw]
 
 
+def estimate_speech_f0_hz(
+    audio_16k: np.ndarray,
+    vad_segments: list[SpeechSegment] | None = None,
+    *,
+    sample_rate: int = VAD_SAMPLE_RATE,
+) -> dict[str, Any]:
+    """Estimate fundamental pitch (F0 Hz) via normalized autocorrelation over active speech segments."""
+    arr = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    if arr.size < int(sample_rate * 0.08):
+        return {"median_f0_hz": 0.0, "voiced_frames": 0, "iqr_hz": 0.0}
+
+    slices: list[np.ndarray] = []
+    if vad_segments:
+        for seg in vad_segments:
+            st = max(0, int(seg.start * sample_rate))
+            en = min(arr.size, int(seg.end * sample_rate))
+            if en - st >= int(sample_rate * 0.05):
+                slices.append(arr[st:en])
+    if not slices:
+        slices = [arr]
+
+    flen = int(sample_rate * 0.04)
+    hop = int(sample_rate * 0.02)
+    ultra_low_lag = max(8, int(sample_rate / 650.0))
+    min_lag = int(sample_rate / 330.0)
+    max_lag = int(sample_rate / 72.0)
+    f0s: list[float] = []
+
+    for sl in slices:
+        for pos in range(0, max(0, sl.size - flen + 1), hop):
+            seg = sl[pos : pos + flen]
+            if float(np.sqrt(np.mean(seg * seg))) < 0.025:
+                continue
+            seg = seg - float(np.mean(seg))
+            corr = np.correlate(seg, seg, mode="full")[flen - 1 :]
+            if corr[0] <= 1e-6:
+                continue
+            corr = corr / corr[0]
+            if min_lag > ultra_low_lag and float(np.max(corr[ultra_low_lag:min_lag])) > 0.88:
+                continue
+            sub = corr[min_lag : min(max_lag, corr.size)]
+            if sub.size == 0:
+                continue
+            pk = int(np.argmax(sub))
+            if float(sub[pk]) >= 0.42:
+                f0s.append(float(sample_rate) / float(min_lag + pk))
+
+    if not f0s:
+        return {"median_f0_hz": 0.0, "voiced_frames": 0, "iqr_hz": 0.0}
+    arr_f0 = np.asarray(f0s, dtype=np.float32)
+    return {
+        "median_f0_hz": round(float(np.median(arr_f0)), 1),
+        "voiced_frames": len(f0s),
+        "iqr_hz": round(float(np.percentile(arr_f0, 75) - np.percentile(arr_f0, 25)), 1),
+    }
+
+
+def _detect_skin_face_boxes(bgr_640: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """Lightweight YCrCb + HSV skin-region fallback filtering out embers, brass masks, and edge clutter."""
+    import cv2
+
+    ycrcb = cv2.cvtColor(bgr_640, cv2.COLOR_BGR2YCrCb)
+    hsv = cv2.cvtColor(bgr_640, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(ycrcb, np.array([55, 134, 80]), np.array([245, 175, 128]))
+    mask[int(bgr_640.shape[0] * 0.78) :, :] = 0
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    boxes: list[tuple[int, int, int, int]] = []
+    for i in range(1, num):
+        x, y, w, h, area = [int(v) for v in stats[i]]
+        if not (34 <= w <= 190 and 38 <= h <= 220 and area >= 900):
+            continue
+        if x < 16 or (x + w) > 624:
+            continue
+        if y > 160:
+            continue
+        ar = w / float(max(1, h))
+        if not (0.48 <= ar <= 1.45):
+            continue
+        comp = labels[y : y + h, x : x + w] == i
+        roi_hsv = hsv[y : y + h, x : x + w]
+        comp_hsv = roi_hsv[comp]
+        if comp_hsv.size == 0:
+            continue
+        hue_med = float(np.median(comp_hsv[:, 0]))
+        sat_med = float(np.median(comp_hsv[:, 1]))
+        # Reject brass/golden masks & warm armor reflections (hue >= 12), cool stone/garments, and oversaturated glows
+        if not (4.0 <= hue_med <= 11.5 and 25.0 <= sat_med <= 125.0):
+            continue
+        # Reject low-frame pale hands/knuckles or chest plates
+        if y >= 165 and sat_med <= 55.0 and ar >= 0.85:
+            continue
+        ember_full = float(np.mean((roi_hsv[:, :, 2] >= 225) & (roi_hsv[:, :, 1] >= 145)))
+        lower_y = y + int(0.6 * h)
+        roi_lower = hsv[lower_y : y + h, x : x + w]
+        ember_lower = float(np.mean((roi_lower[:, :, 2] >= 225) & (roi_lower[:, :, 1] >= 145))) if roi_lower.size else 0.0
+        if ember_full > 0.025 or ember_lower > 0.025:
+            continue
+        boxes.append((x, y, w, h))
+    return boxes
+
+
+def audit_active_speaker_lip_sync(
+    video_path: Path | None,
+    vad_segments: list[SpeechSegment] | None = None,
+    *, first_frame: int = 0, frame_count: int | None = None,
+) -> dict[str, Any]:
+    """Detect persistent faces and lower-face mouth modulation during active speech windows."""
+    if video_path is None or not Path(video_path).is_file():
+        return {"checked": False, "reason": "no_video_file"}
+    vp = Path(video_path)
+    if vp.suffix.lower() not in {".mp4", ".mkv", ".mov", ".avi"}:
+        return {"checked": False, "reason": "audio_only_input"}
+
+    import cv2
+    from .face_identity import detect_face_boxes, load_face_models
+
+    yunet_available = load_face_models() is not None
+    frontal_xml = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml" if hasattr(cv2, "data") else Path("missing.xml")
+    profile_xml = Path(cv2.data.haarcascades) / "haarcascade_profileface.xml" if hasattr(cv2, "data") else Path("missing.xml")
+    frontal_det = None if yunet_available else (cv2.CascadeClassifier(str(frontal_xml)) if frontal_xml.is_file() else None)
+    profile_det = None if yunet_available else (cv2.CascadeClassifier(str(profile_xml)) if profile_xml.is_file() else None)
+    if frontal_det is not None and frontal_det.empty():
+        frontal_det = None
+    if profile_det is not None and profile_det.empty():
+        profile_det = None
+    detector_mode = "yunet" if yunet_available else ("haar" if frontal_det is not None else "skin_cluster")
+
+    cap = cv2.VideoCapture(str(vp))
+    if not cap.isOpened():
+        return {"checked": False, "reason": "video_unreadable"}
+
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+    frames_bgr: list[np.ndarray] = []
+    frames_gray: list[np.ndarray] = []
+    try:
+        if first_frame and not cap.set(cv2.CAP_PROP_POS_FRAMES, first_frame):
+            return {"checked": False, "reason": "seek_failed"}
+        while frame_count is None or len(frames_gray) < frame_count:
+            ok, fr = cap.read()
+            if not ok or fr is None:
+                break
+            sm = cv2.resize(fr, (640, 360))
+            frames_bgr.append(sm)
+            frames_gray.append(cv2.cvtColor(sm, cv2.COLOR_BGR2GRAY))
+    finally:
+        cap.release()
+
+    if frame_count is not None and len(frames_gray) != frame_count:
+        return {"checked": False, "reason": "short_read"}
+    if len(frames_gray) < 8:
+        return {"checked": False, "reason": "too_few_frames"}
+
+    sample_indices = sorted({int(i * (len(frames_gray) - 1) / 11) for i in range(12)})
+    raw_boxes: list[tuple[int, int, int, int]] = []
+    for fi in sample_indices:
+        if yunet_available:
+            y_boxes = detect_face_boxes(frames_bgr[fi], score_threshold=0.62, min_face_px=24)
+            if y_boxes:
+                raw_boxes.extend(y_boxes)
+        elif frontal_det is not None:
+            g = frames_gray[fi]
+            boxes = frontal_det.detectMultiScale(g, scaleFactor=1.12, minNeighbors=5, minSize=(42, 42))
+            if (boxes is None or len(boxes) == 0) and profile_det is not None:
+                boxes = profile_det.detectMultiScale(g, scaleFactor=1.12, minNeighbors=5, minSize=(42, 42))
+            if boxes is not None and len(boxes) > 0:
+                for x, y, w, h in boxes:
+                    raw_boxes.append((int(x), int(y), int(w), int(h)))
+        else:
+            raw_boxes.extend(_detect_skin_face_boxes(frames_bgr[fi]))
+
+    if not raw_boxes:
+        return {"checked": True, "detector": detector_mode, "face_count": 0, "active_talking_faces": 0, "max_mouth_mod": 0.0, "tracks": []}
+
+    clusters: list[list[tuple[int, int, int, int]]] = []
+    for bx in raw_boxes:
+        cx, cy = bx[0] + bx[2] * 0.5, bx[1] + bx[3] * 0.5
+        placed = False
+        for cl in clusters:
+            mx = sum(b[0] + b[2] * 0.5 for b in cl) / len(cl)
+            my = sum(b[1] + b[3] * 0.5 for b in cl) / len(cl)
+            if abs(cx - mx) < 100.0 and abs(cy - my) < 80.0:
+                cl.append(bx)
+                placed = True
+                break
+        if not placed:
+            clusters.append([bx])
+
+    persistent = [cl for cl in clusters if len(cl) >= 4]
+    if not persistent:
+        return {"checked": True, "detector": detector_mode, "face_count": 0, "active_talking_faces": 0, "max_mouth_mod": 0.0, "tracks": []}
+
+    speech_mask = np.zeros(len(frames_gray), dtype=bool)
+    if vad_segments:
+        for seg in vad_segments:
+            s_idx = max(0, int(seg.start * fps))
+            e_idx = min(len(frames_gray), int(seg.end * fps))
+            speech_mask[s_idx:e_idx] = True
+    if not np.any(speech_mask):
+        speech_mask[:] = True
+
+    tracks: list[dict[str, Any]] = []
+    for idx, cl in enumerate(persistent):
+        x = int(sum(b[0] for b in cl) / len(cl))
+        y = int(sum(b[1] for b in cl) / len(cl))
+        w = int(sum(b[2] for b in cl) / len(cl))
+        h = int(sum(b[3] for b in cl) / len(cl))
+        mx0 = max(2, int(x + w * 0.22))
+        mx1 = min(638, int(x + w * 0.78))
+        my0 = max(2, int(y + h * 0.62))
+        my1 = min(358, int(y + h * 0.94))
+        if mx1 <= mx0 + 4 or my1 <= my0 + 4:
+            continue
+        deltas: list[float] = []
+        activity = []
+        for fi in range(2, len(frames_gray)):
+            if frame_count is None and not (speech_mask[fi] and speech_mask[fi - 2]):
+                continue
+            r0 = frames_gray[fi - 2][my0:my1, mx0:mx1].astype(np.float32)
+            # Align up to +-2px camera shift before measuring articulated mouth change
+            best_diff = float(np.mean(np.abs(frames_gray[fi][my0:my1, mx0:mx1].astype(np.float32) - r0)))
+            for dx in (-2, 0, 2):
+                for dy in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    r1 = frames_gray[fi][my0 + dy : my1 + dy, mx0 + dx : mx1 + dx].astype(np.float32)
+                    dval = float(np.mean(np.abs(r1 - r0)))
+                    if dval < best_diff:
+                        best_diff = dval
+            if frame_count is not None:
+                activity.append(round(best_diff, 2))
+            if speech_mask[fi] and speech_mask[fi - 2]:
+                deltas.append(best_diff)
+        mouth_mod = round(float(np.mean(deltas)), 2) if deltas else 0.0
+        tracks.append(
+            {
+                "track_id": idx,
+                "cx_norm": round((x + w * 0.5) / 640.0, 3),
+                "hits": len(cl),
+                "mouth_mod": mouth_mod,
+                **({"activity": activity} if frame_count is not None else {}),
+            }
+        )
+
+    if not tracks:
+        return {"checked": True, "detector": detector_mode, "face_count": 0, "active_talking_faces": 0, "max_mouth_mod": 0.0, "tracks": []}
+
+    max_mod = max(t["mouth_mod"] for t in tracks)
+    active = sum(1 for t in tracks if t["mouth_mod"] >= 2.6 and t["mouth_mod"] >= max_mod * 0.68)
+    return {
+        "checked": True,
+        "detector": detector_mode,
+        "face_count": len(tracks),
+        "active_talking_faces": active,
+        "max_mouth_mod": round(max_mod, 2),
+        "tracks": tracks,
+    }
+
+
 def audit_shot_speech(
     media_path: Path,
     *,
@@ -559,6 +917,10 @@ def audit_shot_speech(
     no_speech_prob_max: float = 0.85,
     avg_logprob_min: float = -1.25,
     ffmpeg_bin: str | None = None,
+    expected_gender: str | None = None,
+    masked_no_lips: bool = False,
+    video_path: Path | None = None,
+    check_asd_lip_sync: bool = True,
 ) -> ShotSpeechAudit:
     """Audit a single shot's audio track with VAD + ASR and align subtitles when spoken."""
     p = Path(media_path)
@@ -612,13 +974,19 @@ def audit_shot_speech(
                 )
             )
         elif vad_total >= 0.25:
+            raw_norm = normalize_dialogue_text(tr.text)
+            boilerplate_filtered = bool(raw_norm and not strip_whisper_boilerplate(tr.text))
             warnings.append(
                 SpeechFinding(
                     "warning",
                     "POSSIBLE_STRAY_SPEECH",
                     shot_id,
                     f"Short/unconfirmed VAD activity ({vad_total:.2f}s) without confident speech transcript",
-                    {"vad_total_sec": vad_total, "raw_transcript": tr.text},
+                    {
+                        "vad_total_sec": vad_total,
+                        "raw_transcript": tr.text,
+                        "boilerplate_filtered": boilerplate_filtered,
+                    },
                 )
             )
         return ShotSpeechAudit(
@@ -629,7 +997,7 @@ def audit_shot_speech(
             ok=len(errors) == 0,
             vad_segments=vad_segs,
             vad_total_sec=vad_total,
-            transcript_text=cleaned_txt or tr.text,
+            transcript_text=cleaned_txt if not (vad_total >= 0.25 and not cleaned_txt) else ("" if bool(normalize_dialogue_text(tr.text) and not strip_whisper_boilerplate(tr.text)) else tr.text),
             errors=errors,
             warnings=warnings,
         )
@@ -642,8 +1010,10 @@ def audit_shot_speech(
         word_timestamps=True,
         vad_filter=True,
     )
-    cer, char_recall = compute_cer(expected_line or "", tr.text)
-    norm_hyp = normalize_dialogue_text(tr.text)
+    simplified_hyp = to_simplified(tr.text) or tr.text
+    cer, char_recall = compute_cer(expected_line or "", simplified_hyp)
+    risk_code, pron = dialogue_risk(expected_line or "", simplified_hyp, fail_threshold=cer_fail_threshold)
+    norm_hyp = normalize_dialogue_text(simplified_hyp)
 
     if not norm_hyp and vad_total < 0.20:
         errors.append(
@@ -655,14 +1025,39 @@ def audit_shot_speech(
                 {"vad_total_sec": vad_total},
             )
         )
-    elif cer > cer_fail_threshold:
+    elif risk_code == "DIALOGUE_CER_HIGH":
         errors.append(
             SpeechFinding(
                 "error",
                 "DIALOGUE_CER_HIGH",
                 shot_id,
-                f"Dialogue CER={cer:.2f} exceeds fail threshold {cer_fail_threshold:.2f} (asr={tr.text!r})",
-                {"expected": expected_line, "transcript": tr.text, "cer": cer, "char_recall": char_recall},
+                f"Dialogue CER={cer:.2f} exceeds fail threshold {cer_fail_threshold:.2f} (asr={simplified_hyp!r})",
+                {
+                    "expected": expected_line,
+                    "transcript": simplified_hyp,
+                    "cer": cer,
+                    "phonetic_cer": pron.phonetic_cer,
+                    "char_recall": char_recall,
+                    "pronunciation": pron.to_dict(),
+                },
+            )
+        )
+    elif risk_code == "DIALOGUE_PRONUNCIATION_ERROR":
+        errors.append(
+            SpeechFinding(
+                "error",
+                "DIALOGUE_PRONUNCIATION_ERROR",
+                shot_id,
+                f"Dialogue pronunciation mismatch ({pron.summary}; pcer={pron.phonetic_cer:.2f}, asr={simplified_hyp!r})",
+                {
+                    "expected": expected_line,
+                    "transcript": simplified_hyp,
+                    "cer": cer,
+                    "phonetic_cer": pron.phonetic_cer,
+                    "char_recall": char_recall,
+                    "pronunciation": pron.to_dict(),
+                    "action": "verify_source_audio",
+                },
             )
         )
     elif cer > cer_warn_threshold:
@@ -671,10 +1066,87 @@ def audit_shot_speech(
                 "warning",
                 "DIALOGUE_CER_WARN",
                 shot_id,
-                f"Dialogue CER={cer:.2f} exceeds warn threshold {cer_warn_threshold:.2f} (asr={tr.text!r})",
-                {"expected": expected_line, "transcript": tr.text, "cer": cer, "char_recall": char_recall},
+                f"Dialogue CER={cer:.2f} exceeds warn threshold {cer_warn_threshold:.2f} (asr={simplified_hyp!r})",
+                {
+                    "expected": expected_line,
+                    "transcript": simplified_hyp,
+                    "cer": cer,
+                    "phonetic_cer": pron.phonetic_cer,
+                    "homophone_only": pron.homophone_only,
+                    "pronunciation_summary": pron.summary,
+                    "char_recall": char_recall,
+                },
             )
         )
+    elif pron.hard_mismatches:
+        warnings.append(
+            SpeechFinding(
+                "warning",
+                "DIALOGUE_PHONETIC_WARN",
+                shot_id,
+                f"Single-syllable phonetic check ({pron.summary}; pcer={pron.phonetic_cer:.2f}, asr={simplified_hyp!r})",
+                {
+                    "expected": expected_line,
+                    "transcript": simplified_hyp,
+                    "cer": cer,
+                    "phonetic_cer": pron.phonetic_cer,
+                    "homophone_only": False,
+                    "pronunciation": pron.to_dict(),
+                },
+            )
+        )
+
+    f0_info = estimate_speech_f0_hz(audio_16k, vad_segs, sample_rate=VAD_SAMPLE_RATE)
+    f0_hz = float(f0_info.get("median_f0_hz") or 0.0)
+    voiced_cnt = int(f0_info.get("voiced_frames") or 0)
+    norm_gender = (expected_gender or "").strip().lower()
+    if style != "Voiceover" and norm_gender in {"male", "female"} and voiced_cnt >= 15 and f0_hz > 0.0:
+        if norm_gender == "male" and f0_hz > 198.0:
+            errors.append(
+                SpeechFinding(
+                    "error",
+                    "VOICE_GENDER_MISMATCH",
+                    shot_id,
+                    f"Male speaker [{speaker}] received female-range pitch F0={f0_hz:.1f}Hz (>198Hz, voiced={voiced_cnt})",
+                    {"speaker": speaker, "expected_gender": norm_gender, "f0_hz": f0_hz, "voiced_frames": voiced_cnt},
+                )
+            )
+        elif norm_gender == "female" and f0_hz < 158.0:
+            errors.append(
+                SpeechFinding(
+                    "error",
+                    "VOICE_GENDER_MISMATCH",
+                    shot_id,
+                    f"Female speaker [{speaker}] received male-range pitch F0={f0_hz:.1f}Hz (<158Hz, voiced={voiced_cnt})",
+                    {"speaker": speaker, "expected_gender": norm_gender, "f0_hz": f0_hz, "voiced_frames": voiced_cnt},
+                )
+            )
+
+    asd_rep: dict[str, Any] | None = None
+    if check_asd_lip_sync and style != "Voiceover":
+        vid_target = video_path if video_path is not None else p
+        asd_rep = audit_active_speaker_lip_sync(vid_target, vad_segs)
+        if asd_rep.get("checked"):
+            if masked_no_lips and int(asd_rep.get("face_count") or 0) >= 1 and float(asd_rep.get("max_mouth_mod") or 0.0) >= 3.2:
+                errors.append(
+                    SpeechFinding(
+                        "error",
+                        "MASKED_SPEAKER_BYSTANDER_MOUTH_MOVING",
+                        shot_id,
+                        f"Detected unmasked face lip motion ({asd_rep.get('max_mouth_mod')}) while masked speaker [{speaker}] speaks",
+                        asd_rep,
+                    )
+                )
+            elif int(asd_rep.get("face_count") or 0) >= 2 and int(asd_rep.get("active_talking_faces") or 0) >= 2:
+                errors.append(
+                    SpeechFinding(
+                        "error",
+                        "MULTI_SPEAKER_CHORUS_MOUTH_LEAK",
+                        shot_id,
+                        f"Detected {asd_rep.get('active_talking_faces')} faces moving lips simultaneously during single-speaker line [{speaker}]",
+                        asd_rep,
+                    )
+                )
 
     clauses = split_dialogue_clauses(expected_line or "")
     aligned = align_clauses_to_words(clauses, list(tr.words), shot_duration=dur_sec, vad_segments=vad_segs)
@@ -697,13 +1169,51 @@ def audit_shot_speech(
         ok=len(errors) == 0,
         vad_segments=vad_segs,
         vad_total_sec=vad_total,
-        transcript_text=tr.text,
+        transcript_text=simplified_hyp,
         cer=cer,
         char_recall=char_recall,
+        f0_hz=f0_hz if voiced_cnt > 0 else None,
+        expected_gender=norm_gender if norm_gender in {"male", "female"} else None,
+        phonetic_cer=pron.phonetic_cer,
+        pronunciation_detail=pron.to_dict(),
+        asd_report=asd_rep,
         subtitle_cues=cues,
         errors=errors,
         warnings=warnings,
     )
+
+
+def speech_input_key(chapter_dir, shots, bundle_path=None):
+    """Bind the ordered speech plan to the exact media used by native assembly."""
+    try:
+        from .direction_gate import digest, fingerprint
+    except ImportError:
+        import hashlib
+
+        def digest(p):
+            if not p:
+                return ""
+            fp = Path(p)
+            return hashlib.sha256(fp.read_bytes()).hexdigest() if fp.is_file() else ""
+
+        def fingerprint(kind, *parts):
+            raw = json.dumps([kind, *parts], ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+            return hashlib.sha256(raw).hexdigest()
+
+    root = Path(chapter_dir)
+    bundle = Path(bundle_path) if bundle_path else root / "h3_prompts.json"
+    sources = []
+    for row in shots:
+        sid = str(row["id"]).zfill(2)
+        media = row.get("raw_video") or row.get("video")
+        if not media:
+            wav = root / "audio" / f"shot_{sid}_native.wav"
+            media = wav if wav.is_file() else root / "video" / f"shot_{sid}_raw.mp4"
+        if row.get("audio_override_path"):
+            sources.append((row, digest(media), digest(row["audio_override_path"])))
+        else:
+            sources.append((row, digest(media)))
+    return fingerprint("speech-inputs/v1", sources, digest(bundle))
 
 
 def audit_chapter_speech(
@@ -716,7 +1226,7 @@ def audit_chapter_speech(
     cer_fail_threshold: float = 0.45,
     ffmpeg_bin: str | None = None,
 ) -> ChapterSpeechAuditReport:
-    """Run local VAD + ASR audit across all shots in a chapter directory."""
+    """Run local VAD + ASR + F0 pitch + ASD lip-sync audit across all shots in a chapter directory."""
     chap_p = Path(chapter_dir)
     audit_p = Path(audit_json) if audit_json is not None else chap_p / "full_9shot_audit.json"
     if not audit_p.is_file():
@@ -724,16 +1234,26 @@ def audit_chapter_speech(
     audit_data = json.loads(audit_p.read_text(encoding="utf-8"))
     chapter_id = str(audit_data.get("chapter") or "01").zfill(2)
 
-    bundle_shots: dict[str, dict[str, Any]] = {}
-    if bundle_dir is not None:
-        b_path = Path(bundle_dir)
-        prompts_p = b_path if b_path.is_file() else b_path / "h3_prompts.json"
-        if prompts_p.is_file():
-            b_data = json.loads(prompts_p.read_text(encoding="utf-8"))
-            for bs in b_data.get("shots") or []:
-                bs_id = str(bs.get("id") or "").zfill(2) if str(bs.get("id") or "").isdigit() else str(bs.get("id") or "")
-                bundle_shots[bs_id] = bs
+    character_bible: dict[str, Any] | None = None
+    parent_proj = chap_p.parent / "project.json"
+    if parent_proj.is_file():
+        try:
+            proj_data = json.loads(parent_proj.read_text(encoding="utf-8-sig"))
+            if isinstance(proj_data.get("character_bible"), dict):
+                character_bible = proj_data["character_bible"]
+        except Exception:
+            character_bible = None
 
+    bundle_shots: dict[str, dict[str, Any]] = {}
+    b_path = Path(bundle_dir) if bundle_dir is not None else chap_p
+    bundle_file = b_path if b_path.is_file() else b_path / "h3_prompts.json"
+    speech_rows = audit_data.get("shots") or []
+    before = speech_input_key(chap_p, speech_rows, bundle_file)
+    if bundle_file.is_file():
+        b_data = json.loads(bundle_file.read_text(encoding="utf-8-sig"))
+        for bs in b_data.get("shots") or []:
+            bs_id = str(bs.get("id") or "")
+            bundle_shots[bs_id.zfill(2) if bs_id.isdigit() else bs_id] = bs
     shared_be = backend or FasterWhisperBackend()
     shot_audits: list[ShotSpeechAudit] = []
     all_cues: list[dict[str, Any]] = []
@@ -757,13 +1277,35 @@ def audit_chapter_speech(
             if tags:
                 expected_line = "".join(tags)
 
+        source = s.get("raw_video") or s.get("video")
+        raw_video_p = Path(source) if source and Path(source).is_file() else None
         native_wav = chap_p / "audio" / f"shot_{sid}_native.wav"
-        if native_wav.is_file():
+        audio_ov_raw = s.get("audio_override_path")
+        if audio_ov_raw:
+            ov_p = Path(str(audio_ov_raw))
+            if not ov_p.is_file():
+                raise FileNotFoundError(f"Missing audio override input for {sid}")
+            media_p = ov_p
+        # Do not let an extracted WAV from a previous render shadow the new video.
+        elif raw_video_p is not None:
+            media_p = raw_video_p
+        elif source:
+            raise FileNotFoundError(f"Missing speech audit input for {sid}")
+        elif native_wav.is_file():
             media_p = native_wav
-        elif s.get("raw_video") and Path(str(s["raw_video"])).is_file():
-            media_p = Path(str(s["raw_video"]))
         else:
             media_p = chap_p / "video" / f"shot_{sid}_raw.mp4"
+
+        exp_gender = s.get("expected_gender")
+        exp_masked = bool(s.get("masked_no_lips")) if "masked_no_lips" in s else False
+        if expected_line and speaker != "Speaker":
+            from .character_bible import resolve_character_voice_spec
+
+            vspec = resolve_character_voice_spec(speaker, character_bible)
+            if not exp_gender and vspec["gender"] in {"male", "female"}:
+                exp_gender = vspec["gender"]
+            if "masked_no_lips" not in s:
+                exp_masked = bool(vspec["masked_no_lips"])
 
         res = audit_shot_speech(
             media_p,
@@ -775,6 +1317,9 @@ def audit_chapter_speech(
             cer_warn_threshold=cer_warn_threshold,
             cer_fail_threshold=cer_fail_threshold,
             ffmpeg_bin=ffmpeg_bin,
+            expected_gender=exp_gender,
+            masked_no_lips=exp_masked,
+            video_path=raw_video_p,
         )
         shot_audits.append(res)
         all_cues.extend(res.subtitle_cues)
@@ -799,7 +1344,10 @@ def audit_chapter_speech(
 
     err_count = sum(len(s.errors) for s in shot_audits)
     warn_count = sum(len(s.warnings) for s in shot_audits)
+    if speech_input_key(chap_p, speech_rows, bundle_file) != before:
+        raise RuntimeError("Speech inputs changed during audit. Run the audit again.")
     return ChapterSpeechAuditReport(
+        speech_input_key=before,
         schema=SPEECH_AUDIT_SCHEMA,
         chapter=chapter_id,
         ok=err_count == 0,
@@ -849,6 +1397,7 @@ def build_auto_chapter_mix(
 
     return {
         "chapter": chapter_report.chapter,
+        "speech_input_key": chapter_report.speech_input_key,
         "audited": chapter_report.ok,
         "auto_generated": True,
         "audio_source_override": dict(chapter_report.suggested_audio_source_override),
@@ -864,6 +1413,7 @@ def build_auto_chapter_mix(
                     "ok": sa.ok,
                     "vad_total_sec": sa.vad_total_sec,
                     "cer": sa.cer,
+                    "phonetic_cer": sa.phonetic_cer,
                     "transcript": sa.transcript_text,
                     "errors": [e.code for e in sa.errors],
                     "warnings": [w.code for w in sa.warnings],

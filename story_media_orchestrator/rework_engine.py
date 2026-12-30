@@ -118,7 +118,7 @@ def run_image_pre_audit_and_rework(
     project_root = Path(root)
     manifest_path = project_root / "project.json"
     verdict = critique_shot(manifest, shot, "image", frame_path, evaluator=evaluator, root=project_root)
-    shot.quality_report = verdict
+    shot.record_quality(verdict, "image", manifest.character_bible)
     require_critic = bool(
         isinstance(manifest.supervisor_policy, dict)
         and manifest.supervisor_policy.get("require_vlm_critic")
@@ -191,7 +191,7 @@ def run_image_pre_audit_and_rework(
         record_auto_anchor_frame(manifest, project_root, shot, current_path)
 
         verdict = critique_shot(manifest, shot, "image", current_path, evaluator=evaluator, root=project_root)
-        shot.quality_report = verdict
+        shot.record_quality(verdict, "image", manifest.character_bible)
         if verdict.get("decision") == "unavailable" and require_critic:
             if fly_dir is not None:
                 resolve_pending_case_on_verdict(fly_dir, shot, verdict)
@@ -268,7 +268,7 @@ def run_video_post_audit_and_rework(
     diag = refresh_shot_diagnostics(manifest, project_root, shot.id)
     sheet_or_video = (diag.get("video") or {}).get("contact_sheet_path") or video_path
     verdict = critique_shot(manifest, shot, "video", sheet_or_video, evaluator=evaluator, root=project_root)
-    shot.quality_report = verdict
+    shot.record_quality(verdict, "video", manifest.character_bible)
     require_critic = bool(
         isinstance(manifest.supervisor_policy, dict)
         and manifest.supervisor_policy.get("require_vlm_critic")
@@ -277,7 +277,16 @@ def run_video_post_audit_and_rework(
         shot.review = "needs_takeover"
         shot.error = f"critic_unavailable:video:{verdict.get('reason', '')}"
         return video_path
-    if verdict.get("decision") != "failed":
+    try:
+        from .review_routing import route
+    except ModuleNotFoundError as exc:
+        if exc.name != __package__ + ".review_routing":
+            raise
+        # Standalone public build retains the existing local decision contract.
+        def route(row):
+            return "rerender" if (row.get("decision") == "failed"
+                                  and (row.get("rework_action") or {}).get("strategy") != "none") else "hold"
+    if route(verdict) != "rerender":
         return video_path
 
     fly_dir = resolve_flywheel_dir(manifest, project_root)
@@ -288,6 +297,8 @@ def run_video_post_audit_and_rework(
     current_video = video_path
 
     for step in range(1, remaining + 1):
+        if route(verdict) != "rerender":
+            return current_video
         round_num = used_rounds + step
         before_snap = _capture_snapshot(manifest, shot)
         target_route = _select_upgraded_video_route(shot, verdict, manifest=manifest)
@@ -381,7 +392,7 @@ def run_video_post_audit_and_rework(
         diag = refresh_shot_diagnostics(manifest, project_root, shot.id)
         sheet_or_video = (diag.get("video") or {}).get("contact_sheet_path") or current_video
         verdict = critique_shot(manifest, shot, "video", sheet_or_video, evaluator=evaluator, root=project_root)
-        shot.quality_report = verdict
+        shot.record_quality(verdict, "video", manifest.character_bible)
         if verdict.get("decision") == "unavailable" and require_critic:
             if fly_dir is not None:
                 resolve_pending_case_on_verdict(fly_dir, shot, verdict)

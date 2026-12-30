@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from .atomic_io import atomic_replace_with_retry
+
 CANVAS_SIZES: dict[str, tuple[int, int]] = {
     "16:9": (1280, 720),
     "9:16": (720, 1280),
@@ -451,7 +453,7 @@ def _synthesize_builtin_bgm_wav(preset: str, target: Path, duration: float = 12.
             wav_out.setsampwidth(2)
             wav_out.setframerate(sample_rate)
             wav_out.writeframes(pcm)
-        temporary.replace(target)
+        atomic_replace_with_retry(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
     return target
@@ -535,7 +537,7 @@ def mix_audio_with_bgm(
             check=True,
             capture_output=True,
         )
-        temporary.replace(target)
+        atomic_replace_with_retry(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
     return target
@@ -624,7 +626,7 @@ def compose_xfade_segments(
             check=True,
             capture_output=True,
         )
-        temporary.replace(target)
+        atomic_replace_with_retry(temporary, target)
     finally:
         script_file.unlink(missing_ok=True)
         temporary.unlink(missing_ok=True)

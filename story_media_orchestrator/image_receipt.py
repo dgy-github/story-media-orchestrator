@@ -6,6 +6,7 @@ import json
 from uuid import uuid4
 from urllib.error import HTTPError
 
+from .atomic_io import atomic_replace_with_retry
 from .video_checkpoint import exclusive_receipt
 
 
@@ -22,7 +23,7 @@ def generate_candidate(provider, candidate, store, batch_id, index):
         temporary = path.with_name(path.name + "." + uuid4().hex + ".tmp")
         try:
             temporary.write_text(json.dumps(receipt), encoding="utf-8")
-            temporary.replace(path)
+            atomic_replace_with_retry(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
 

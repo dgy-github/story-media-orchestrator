@@ -8,6 +8,8 @@ from pathlib import Path
 from uuid import uuid4
 from urllib.error import HTTPError
 
+from .atomic_io import atomic_replace_with_retry
+
 
 @contextmanager
 def exclusive_receipt(path, task_name="video"):
@@ -42,7 +44,7 @@ def execute_with_receipt(client, graph, store, execute):
         temporary = path.with_name(path.name + "." + uuid4().hex + ".tmp")
         try:
             temporary.write_text(json.dumps(value), encoding="utf-8")
-            temporary.replace(path)
+            atomic_replace_with_retry(temporary, path)
         finally: temporary.unlink(missing_ok=True)
     with exclusive_receipt(path):
         receipt = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}

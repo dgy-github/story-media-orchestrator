@@ -148,3 +148,46 @@ def test_script_rehearsal_combines_genre_gaps_and_demo_flywheel_lessons(tmp_path
     cli_out = json.loads(capsys.readouterr().out)
     assert rc == 1
     assert cli_out["genre"] == "xianxia"
+
+
+def test_blind_script_review(tmp_path, monkeypatch):
+    import pytest
+    reviewer = pytest.importorskip("story_media_orchestrator.blind_script_review")
+    from story_media_orchestrator.manifest import Shot
+
+    manifest = ProjectManifest.create("hidden_id", "旧稿。")
+    manifest.shots = [
+        Shot("shot-01", "不可泄露", scene_context={"visual_action": "天色已晚", "score": 100}),
+        Shot("shot-02", "他推门", dialogue_lines=[{"speaker": "甲", "text": "你来了"}]),
+    ]
+    manifest.save(tmp_path / "project.json")
+    monkeypatch.delenv("STORY_LOCAL_SCRIPT_MODEL", raising=False)
+    assert audit_project_script(tmp_path)["blind_review"]["status"] == "not_run"
+
+    def vote(model, prompt):
+        assert "天色已晚" in prompt and "他推门" in prompt and "你来了" in prompt
+        assert "hidden_id" not in prompt and "不可泄露" not in prompt and "score" not in prompt
+        return {
+            "summary": "缺少来访动机",
+            "checks": [
+                dict(
+                    axis=axis,
+                    beat=2,
+                    quote="他推门",
+                    reason="未交代动机",
+                    severity="blocker" if axis == "motivation" else "warning",
+                    fix="提前交代来意",
+                )
+                for axis in reviewer.AXES
+            ],
+        }
+
+    monkeypatch.setenv("STORY_LOCAL_SCRIPT_MODEL", "fake")
+    monkeypatch.setattr(reviewer, "local_vote", vote)
+    result = audit_project_script(tmp_path)
+    assert result["blind_review"]["passed"] is False and "shot-02" in result["blocking_shots"]
+    assert not result["ok"]
+    fake = vote("fake", result["llm_review_prompt"])
+    fake["checks"][0]["quote"] = "不存在"
+    monkeypatch.setattr(reviewer, "local_vote", lambda *args: fake)
+    assert audit_project_script(tmp_path)["blind_review"]["status"] == "unavailable"

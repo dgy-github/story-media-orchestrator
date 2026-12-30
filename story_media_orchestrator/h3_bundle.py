@@ -53,6 +53,15 @@ SILENT_SPEECH_TRIGGER_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
     ("murmuring_voices", re.compile(r"\bmurmuring\s+voices?\b", re.IGNORECASE), ""),
     ("whispered_words", re.compile(r"\bwhispered\s+words?\b", re.IGNORECASE), ""),
+    (
+        "negative_vocal_phrase",
+        re.compile(
+            r"(?:zero|no|without)\s+(?:human\s+)?(?:voices?|speech|dialogue|panting|breathing|gasp(?:ing)?|words)\b",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    ("vocal_panic_cues", re.compile(r"\b(?:heavy\s+breathing|panting|gasping)\b", re.IGNORECASE), ""),
 )
 
 
@@ -169,8 +178,10 @@ def sanitize_silent_soundscape(h3_prompt: str, *, has_dialogue: bool) -> tuple[s
         return h3_prompt, []
 
     cleaned = re.sub(r"\s{2,}", " ", cleaned)
-    cleaned = re.sub(r"\s+([.,])", r"\1", cleaned)
-    cleaned = cleaned.strip().rstrip(",")
+    cleaned = re.sub(r",\s*,+", ",", cleaned)
+    cleaned = re.sub(r"([,;])\s*\.", ".", cleaned)
+    cleaned = re.sub(r"\s+([.,;])", r"\1", cleaned)
+    cleaned = cleaned.strip().strip(",;")
     if cleaned and not cleaned.endswith("."):
         cleaned += "."
 

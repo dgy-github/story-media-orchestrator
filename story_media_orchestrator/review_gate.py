@@ -6,7 +6,12 @@ from pathlib import Path
 
 def fingerprint(manifest, stage):
     data = {'story': manifest.story, 'shots': [
-        {'id': s.id, 'text': s.text, 'context': s.scene_context} for s in manifest.shots]}
+        {'id': s.id, 'text': s.text, 'context': {k: v for k, v in s.scene_context.items()
+         if stage != 'storyboard' or k != '_external_image_provenance'}} for s in manifest.shots]}
+    if (manifest.supervisor_policy.get("production_automation") or {}).get("enabled"):
+        for row, s in zip(data["shots"], manifest.shots):
+            row.update(dialogue=s.dialogue_lines, narration=s.narration, characters=s.character_locks,
+                       context={k:v for k,v in s.scene_context.items() if not k.startswith("_")})
     if stage == 'assets':
         data['settings'] = [manifest.mode, manifest.tts_source, manifest.image_source,
                             manifest.image_model, manifest.image_size, manifest.video_options]

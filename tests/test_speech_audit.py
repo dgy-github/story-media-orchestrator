@@ -277,3 +277,64 @@ def test_cli_audit_speech_with_mocked_backend(tmp_path: Path, monkeypatch, capsy
     assert captured["ok"] is True
     assert captured["cer"] == 0.0
     assert json_out.is_file()
+
+
+def test_audit_active_speaker_prefers_yunet_and_ignores_nonface_blobs(tmp_path: Path, monkeypatch) -> None:
+    import cv2
+    import numpy as np
+    import pytest
+    fi_mod = pytest.importorskip("story_media_orchestrator.face_identity")
+    from story_media_orchestrator.speech_audit import audit_active_speaker_lip_sync
+
+    vid = tmp_path / "masked_gold.mp4"
+    writer = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 24.0, (320, 180))
+    for i in range(16):
+        frame = np.zeros((180, 320, 3), dtype=np.uint8)
+        # Golden armor/lantern hue blob that would fool naive HSV skin_cluster, not a human face
+        cv2.rectangle(frame, (80 + (i % 2) * 4, 40), (140, 110), (70, 150, 210), -1)
+        writer.write(frame)
+    writer.release()
+
+    monkeypatch.setattr(fi_mod, "load_face_models", lambda model_dir=None: ("det", "rec"))
+    monkeypatch.setattr(fi_mod, "detect_face_boxes", lambda img, **kw: [])
+    res_none = audit_active_speaker_lip_sync(vid)
+    assert res_none["checked"] is True
+    assert res_none["detector"] == "yunet"
+    assert res_none["face_count"] == 0
+    assert res_none["max_mouth_mod"] == 0.0
+
+    monkeypatch.setattr(fi_mod, "detect_face_boxes", lambda img, **kw: [(160, 40, 80, 80)])
+    res_face = audit_active_speaker_lip_sync(vid)
+    assert res_face["checked"] is True
+    assert res_face["detector"] == "yunet"
+    assert res_face["face_count"] == 1
+    assert len(res_face["tracks"]) == 1
+
+
+def test_mandarin_risk_is_not_raw_cer(tmp_path):
+    import pytest
+    evaluate_speech_audit_gate = pytest.importorskip("story_media_orchestrator.mastering").evaluate_speech_audit_gate
+
+    path = _make_wav(tmp_path / "sample.wav")
+
+    def check(expected, transcript):
+        tr = TranscriptResult(text=transcript, language="zh", segments=(), words=())
+        return audit_shot_speech(
+            path,
+            shot_id="11",
+            expected_line=expected,
+            backend=FakeSpeechBackend([([SpeechSegment(0.2, 2.8)], tr)]),
+        )
+
+    clean = check("私传符露", "死传俘虏")
+    assert clean.ok and clean.warnings[0].detail["homophone_only"]
+    particle = check("老祝没害过一个人，我跟他们拼了。", "老朱没害过一个人，我跟他们拼啊。")
+    assert particle.ok and particle.warnings
+    assert not check("两只蝼蚁来了", "两只楼企来啊").ok
+    risk = check("苍天准我族收血食，两只蝼蚁也敢拦？", "苍天准我足收雪石，两只楼企也敢拦。")
+    assert not risk.ok and risk.errors[0].code == "DIALOGUE_PRONUNCIATION_ERROR"
+    legacy = dict(risk.to_dict(), ok=True, errors=[])
+    report = tmp_path / "old.json"
+    report.write_text(json.dumps(dict(ok=True, shots=[legacy, dict(clean.to_dict(), shot_id="12")])))
+    gate = evaluate_speech_audit_gate(report)
+    assert not gate["passed"] and gate["transcript_conflicts"][0]["action"] == "verify_source_audio"

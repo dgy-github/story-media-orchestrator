@@ -111,7 +111,7 @@ def _detect_split_panel_bars(path: Path) -> str | None:
     return None
 
 
-def _encode_image_for_vlm(path: Path, *, max_edge: int = 1024) -> str | None:
+def _encode_image_for_vlm(path: Path, *, max_edge: int = 1024, quality: int = 85) -> str | None:
     if not path.is_file() or path.suffix.lower() not in _IMAGE_SUFFIXES:
         return None
     from PIL import Image
@@ -121,28 +121,43 @@ def _encode_image_for_vlm(path: Path, *, max_edge: int = 1024) -> str | None:
         if max(rgb.size) > max_edge:
             rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
         buf = BytesIO()
-        rgb.save(buf, format="JPEG", quality=85)
+        rgb.save(buf, format="JPEG", quality=int(quality))
     payload = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/jpeg;base64,{payload}"
 
 
 def _parse_json_response(raw_text: str) -> dict[str, Any]:
     cleaned = (raw_text or "").strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned)
-        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.S | re.I).strip()
     try:
         parsed = json.loads(cleaned)
         if isinstance(parsed, dict):
             return parsed
     except json.JSONDecodeError:
         pass
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start != -1 and end > start:
-        parsed = json.loads(cleaned[start : end + 1])
-        if isinstance(parsed, dict):
-            return parsed
+    for block in re.findall(r"```(?:[a-zA-Z0-9_-]+)?\s*(.*?)```", cleaned, flags=re.S):
+        candidate = block.strip()
+        if not candidate:
+            continue
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    decoder = json.JSONDecoder()
+    dict_candidates: list[dict[str, Any]] = []
+    verdict_keys = {"decision", "scores", "reason", "failure_code"}
+    for match in re.finditer(r"\{", cleaned):
+        try:
+            obj, _end = decoder.raw_decode(cleaned, match.start())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            dict_candidates.append(obj)
+    if dict_candidates:
+        verdict_candidates = [c for c in dict_candidates if verdict_keys.intersection(c.keys())]
+        return verdict_candidates[-1] if verdict_candidates else dict_candidates[-1]
     raise ValueError("VLM critic response did not contain a valid JSON object")
 
 
@@ -416,10 +431,6 @@ def _call_dashscope_vlm(
         for fb_m in (m.strip() for m in raw_fallbacks.split(",") if m.strip()):
             if fb_m not in candidate_models:
                 candidate_models.append(fb_m)
-    elif model.startswith("gpt-"):
-        for fb_m in ("gpt-5.6-terra", "gpt-5.6-luna", "gpt-6-astra", "gpt-6-sol"):
-            if fb_m not in candidate_models:
-                candidate_models.append(fb_m)
 
     headers = {
         "Content-Type": "application/json",
@@ -429,6 +440,10 @@ def _call_dashscope_vlm(
     parsed: dict[str, Any] | None = None
     used_model = model
     last_err: Exception | None = None
+    from .critic_credentials import review_model_allowed
+    candidate_models = [name for name in candidate_models if review_model_allowed(name)]
+    if not candidate_models:
+        raise ValueError("Review model disabled")
     for cand_model in candidate_models:
         cand_payload = {**payload, "model": cand_model}
         req_bytes = json.dumps(cand_payload, ensure_ascii=False).encode("utf-8")

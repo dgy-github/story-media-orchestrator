@@ -264,8 +264,10 @@ def scan_media_anomalies(
     container_dur = _parse_hhmmss(dur_m.group(1)) if dur_m else 0.0
     loudness, m_map = _parse_ebur128_output(out, include_peak=True)
 
+    audio_dur_sec = round(max(m_map.keys()), 3) if m_map else 0.0
     return {
         "container_dur_sec": round(container_dur, 3),
+        "audio_dur_sec": audio_dur_sec,
         "black_windows": _parse_detect_windows(out, "black", container_dur),
         "freeze_windows": _parse_detect_windows(out, "freeze", container_dur),
         "silence_windows": _parse_detect_windows(out, "silence", container_dur),
@@ -463,6 +465,16 @@ def verify_master_release(
 
     scan = scan_media_anomalies(p, ffmpeg_bin=ffmpeg_bin)
     total_dur = scan["container_dur_sec"] or vprobe["dur_sec"]
+    audio_dur = float(scan.get("audio_dur_sec") or 0.0)
+    if total_dur > 4.0 and audio_dur < (total_dur - 2.0):
+        errors.append(
+            VerifyFinding(
+                "error",
+                "AUDIO_STREAM_TRUNCATED",
+                f"Audio stream ends early at {audio_dur:.2f}s vs video duration {total_dur:.2f}s",
+                {"audio_dur_sec": audio_dur, "video_dur_sec": total_dur},
+            )
+        )
     allowed_cards = list(title_card_windows or [])
 
     for bw in scan["black_windows"]:
@@ -565,6 +577,7 @@ def verify_master_release(
 
     metrics: dict[str, Any] = {
         "video": vprobe,
+        "audio_dur_sec": audio_dur,
         "loudness": loudness,
         "black_window_count": len(scan["black_windows"]),
         "silence_window_count": len(scan["silence_windows"]),

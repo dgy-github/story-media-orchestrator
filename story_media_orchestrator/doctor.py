@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -105,8 +106,6 @@ class _NoRedirect(urllib_request.HTTPRedirectHandler):
 
 
 def _check_local_toolchain() -> dict[str, Any]:
-    import shutil
-
     ffmpeg_path: str | None = None
     ffmpeg_source = "missing"
     ffmpeg_error: str | None = None
@@ -139,6 +138,7 @@ def _check_local_toolchain() -> dict[str, Any]:
         pil_version = None
 
     faster_whisper_available = importlib.util.find_spec("faster_whisper") is not None
+    git_available = shutil.which("git") is not None
 
     install_hints: list[str] = []
     if ffmpeg_path is None:
@@ -158,6 +158,7 @@ def _check_local_toolchain() -> dict[str, Any]:
         "ffprobe_available": ffprobe_path is not None,
         "ffprobe_path": ffprobe_path,
         "ffprobe_required": False,
+        "git_available": git_available,
         "cv2_version": cv2_version,
         "pillow_version": pil_version,
         "faster_whisper_available": faster_whisper_available,
@@ -219,28 +220,56 @@ def _check_sibling_repositories(
 
 
 def _inspect_git_push_lock(repo_dir: Path) -> dict[str, Any]:
+    git_in_path = shutil.which("git") is not None
     if not repo_dir.is_dir() or not (repo_dir / ".git").exists():
         return {
             "path": str(repo_dir),
             "is_git_repo": False,
+            "git_available": git_in_path,
             "push_locked": False,
             "reason": "not a git repository",
             "remotes": {},
             "tracking_branches": [],
         }
 
-    remotes_proc = subprocess.run(
-        ["git", "-C", str(repo_dir), "remote", "-v"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=5,
-    )
+    def _run_git(args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(repo_dir), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+
+    try:
+        remotes_proc = _run_git(["remote", "-v"])
+    except FileNotFoundError as exc:
+        return {
+            "path": str(repo_dir),
+            "is_git_repo": True,
+            "git_available": False,
+            "push_locked": False,
+            "reason": f"git executable not found in PATH: {exc}",
+            "remotes": {},
+            "tracking_branches": [],
+        }
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {
+            "path": str(repo_dir),
+            "is_git_repo": True,
+            "git_available": True,
+            "push_locked": False,
+            "reason": f"git command failed: {exc}",
+            "remotes": {},
+            "tracking_branches": [],
+        }
+
     if remotes_proc.returncode != 0:
         return {
             "path": str(repo_dir),
             "is_git_repo": True,
+            "git_available": True,
             "push_locked": False,
             "reason": f"git remote -v failed: {remotes_proc.stderr.strip()}",
             "remotes": {},
@@ -255,14 +284,30 @@ def _inspect_git_push_lock(repo_dir: Path) -> dict[str, Any]:
         name, url, direction = m.groups()
         remotes.setdefault(name, {})[direction] = url
 
-    branches_proc = subprocess.run(
-        ["git", "-C", str(repo_dir), "for-each-ref", "--format=%(refname:short)|%(upstream:short)", "refs/heads"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=5,
-    )
+    try:
+        branches_proc = _run_git(
+            ["for-each-ref", "--format=%(refname:short)|%(upstream:short)", "refs/heads"]
+        )
+    except FileNotFoundError as exc:
+        return {
+            "path": str(repo_dir),
+            "is_git_repo": True,
+            "git_available": False,
+            "push_locked": False,
+            "reason": f"git executable not found in PATH: {exc}",
+            "remotes": remotes,
+            "tracking_branches": [],
+        }
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {
+            "path": str(repo_dir),
+            "is_git_repo": True,
+            "git_available": True,
+            "push_locked": False,
+            "reason": f"git command failed: {exc}",
+            "remotes": remotes,
+            "tracking_branches": [],
+        }
     tracking_branches: list[dict[str, str]] = []
     if branches_proc.returncode == 0:
         for line in branches_proc.stdout.splitlines():
@@ -296,6 +341,7 @@ def _inspect_git_push_lock(repo_dir: Path) -> dict[str, Any]:
     return {
         "path": str(repo_dir),
         "is_git_repo": True,
+        "git_available": True,
         "push_locked": push_locked,
         "remotes": remotes,
         "tracking_branches": tracking_branches,
@@ -321,8 +367,10 @@ def _check_closed_source_git_locks(
 
     repos = {name: _inspect_git_push_lock(path) for name, path in targets.items()}
     closed_source_safe = bool(repos) and all(entry.get("push_locked") is True for entry in repos.values())
+    git_available = all(entry.get("git_available", True) for entry in repos.values()) if repos else (shutil.which("git") is not None)
     return {
         "closed_source_safe": closed_source_safe,
+        "git_available": git_available,
         "repositories": repos,
     }
 
@@ -362,14 +410,49 @@ def _sanitize_url(raw_url: str) -> str:
     return urllib_parse.urlunsplit((parsed.scheme, netloc, parsed.path.rstrip("/"), "", ""))
 
 
-def _http_get_json(url: str, *, timeout: float) -> dict[str, Any]:
+def _http_get_json(
+    url: str,
+    *,
+    timeout: float,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
     opener = urllib_request.build_opener(_NoRedirect())
-    req = urllib_request.Request(url, method="GET")
+    req = urllib_request.Request(url, method="GET", headers=dict(headers or {}))
     with opener.open(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8") or "{}")
     if not isinstance(data, dict):
         raise ValueError("ComfyUI response must be a JSON object")
     return data
+
+
+def _http_get_json_with_api_fallback(
+    base_url: str,
+    route: str,
+    *,
+    token_q: str,
+    timeout: float,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    clean_base = base_url.rstrip("/")
+    clean_route = route if route.startswith("/") else f"/{route}"
+    candidates = [clean_route]
+    if not clean_route.startswith("/api/"):
+        candidates.append(f"/api{clean_route}")
+    last_err: Exception | None = None
+    for idx, cand in enumerate(candidates):
+        url = f"{clean_base}{cand}{token_q}"
+        try:
+            if headers:
+                return _http_get_json(url, timeout=timeout, headers=headers)
+            return _http_get_json(url, timeout=timeout)
+        except urllib_error.HTTPError as exc:
+            last_err = exc
+            if exc.code == 404 and idx + 1 < len(candidates):
+                continue
+            raise
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError(f"Unable to fetch ComfyUI route {clean_route}")
 
 
 def _collect_string_choices(obj: Any, sink: set[str]) -> None:
@@ -446,9 +529,14 @@ def _check_comfyui_h3(*, probe_network: bool, timeout: float) -> dict[str, Any]:
         }
 
     token_q = f"?token={urllib_parse.quote(raw_token, safe='')}" if raw_token else ""
+    auth_headers = {"Authorization": f"Bearer {raw_token}"} if raw_token else None
     try:
-        stats = _http_get_json(f"{raw_base.rstrip('/')}/system_stats{token_q}", timeout=timeout)
-        object_info = _http_get_json(f"{raw_base.rstrip('/')}/object_info{token_q}", timeout=timeout)
+        stats = _http_get_json_with_api_fallback(
+            raw_base, "/system_stats", token_q=token_q, timeout=timeout, headers=auth_headers
+        )
+        object_info = _http_get_json_with_api_fallback(
+            raw_base, "/object_info", token_q=token_q, timeout=timeout, headers=auth_headers
+        )
     except (urllib_error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
         return {
             "configured": True,
@@ -557,6 +645,9 @@ def run_preflight_doctor(
     missing_siblings = [name for name, info in siblings.items() if not info["exists"]]
     if missing_siblings:
         warnings.append(f"sibling repositories missing: {', '.join(missing_siblings)}")
+
+    if not git_locks.get("git_available", True):
+        warnings.append("git executable not found in PATH; unable to verify closed-source git push locks")
 
     if not git_locks["closed_source_safe"]:
         unlocked = [

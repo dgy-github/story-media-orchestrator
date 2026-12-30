@@ -30,8 +30,8 @@ STYLE_PRESETS: dict[str, dict[str, str]] = {
     },
     "guofeng_3d": {
         "label": "国风CG",
-        "prompt": "国风玄幻电影级3D渲染，精细东方服饰纹理与体积光",
-        "negative": "低模，模糊贴图，现代西装混搭",
+        "prompt": "国风玄幻电影级3D动漫CG渲染（半写实3D立体骨相漫质感），精细3D建模五官轮廓与次表面散射肤质，精细东方服饰纹理与戏剧体积光",
+        "negative": "低模，模糊贴图，现代西装混搭，真人实拍照片，影视剧真人演员，横店电视剧剧照，真实毛孔照片感，扁平2D赛璐璐粗黑描边",
     },
     "ink_wash": {
         "label": "新中式水墨",
@@ -199,7 +199,7 @@ def _profile_from_dict(project_id: str, key: str, raw: dict[str, Any]) -> dict[s
     name = str(raw.get("name") or raw.get("node_id") or key).strip()
     appearance = _join_unique([
         str(raw.get(field) or "")
-        for field in ("appearance", "features", "face", "hair", "age", "gender")
+        for field in ("appearance", "features", "face", "hair", "age", "age_stage", "facial_hair", "gender", "stage_1", "stage_default")
         if isinstance(raw.get(field), str) and raw.get(field)
     ])
     description = str(raw.get("description") or raw.get("visual") or "").strip()
@@ -227,6 +227,9 @@ def _profile_from_dict(project_id: str, key: str, raw: dict[str, Any]) -> dict[s
         "ref_image": str(raw.get("ref_image")).strip() if isinstance(raw.get("ref_image"), str) and raw.get("ref_image").strip() else None,
         "anchor_shot_id": str(raw.get("anchor_shot_id")).strip() if isinstance(raw.get("anchor_shot_id"), str) and raw.get("anchor_shot_id").strip() else None,
     }
+    for k, v in raw.items():
+        if isinstance(k, str) and k.startswith("stage_") and isinstance(v, str) and v.strip():
+            profile[k] = v.strip()
     return profile
 
 
@@ -440,9 +443,21 @@ def sync_character_bible(
             entry.get("seed"),
             deterministic_character_seed(manifest.project_id, key),
         )
+        if not entry.get("appearance"):
+            entry["appearance"] = _join_unique(
+                [
+                    str(entry.get(f) or "")
+                    for f in ("features", "face", "hair", "age", "age_stage", "facial_hair", "gender", "stage_1", "stage_default")
+                    if isinstance(entry.get(f), str) and entry.get(f)
+                ]
+            )
         if not entry.get("visual_dna"):
             entry["visual_dna"] = _join_unique(
-                [str(entry.get("appearance") or ""), str(entry.get("clothing") or "")]
+                [
+                    str(entry.get("appearance") or ""),
+                    str(entry.get("clothing") or ""),
+                    str(entry.get("description") or ""),
+                ]
             )
     return bible
 
@@ -931,6 +946,59 @@ def build_consistent_image_scene(
             if parts:
                 scene["negative"] = "，".join(parts)
 
+    # Anti-drift locks for historical-name age/beard priors and shaved-head monk hair drift.
+    if resolved:
+        char_blobs = [
+            " ".join(
+                str(p.get(f) or "")
+                for f in ("name", "role", "appearance", "visual_dna", "stage_1", "stage_default")
+            )
+            for p in resolved
+        ]
+        cont_blob = str((shot.scene_context or {}).get("continuity") or "")
+        combined_blob = " ".join(char_blobs + [cont_blob])
+        has_bearded_char = bool(
+            re.search(
+                r"(?:(?<![无不未没非])(?<!并非)(?:蓄须|长须|胡须|络腮胡|山羊胡|满脸胡茬)|(?<!no\s)(?<!not\s)(?<!without\s)\b(?:beard|mustache)\b)",
+                combined_blob,
+                re.IGNORECASE,
+            )
+        )
+        wants_clean_shaven = bool(re.search(r"(?:无须|无胡须|不蓄须|清瘦少年|少年|青年|clean[\s-]?shaven|no\s+beard)", combined_blob, re.IGNORECASE))
+        has_long_hair_char = bool(
+            re.search(
+                r"(?:(?<![无不未没非])(?<!并非)(?:长发|黑发|白发|束发|挽髻|马尾|发簪|玉簪|木簪|双丫髻)|(?<!no\s)(?<!not\s)(?<!without\s)\b(?:long\s+hair|ponytail|hairpin)\b)",
+                combined_blob,
+                re.IGNORECASE,
+            )
+        )
+        has_bald_monk = bool(
+            re.search(
+                r"(?:(?<![无不未没非])(?<!并非)(?:光头|剃度|小和尚|戒疤)|(?<!no\s)(?<!not\s)(?<!without\s)\b(?:shaved[\s-]?head|bald)\b)",
+                combined_blob,
+                re.IGNORECASE,
+            )
+        )
+
+        auto_neg_terms: list[str] = []
+        if wants_clean_shaven and not has_bearded_char:
+            auto_neg_terms.extend(["胡须", "络腮胡", "山羊胡", "中年大叔", "beard", "mustache"])
+        if has_bald_monk and not has_long_hair_char:
+            auto_neg_terms.extend(["长发", "束发", "发冠", "发簪", "long hair", "topknot", "hairpin"])
+
+        if auto_neg_terms:
+            base_neg = str(scene.get("negative") or "").strip()
+            neg_parts: list[str] = []
+            seen_neg_terms: set[str] = set()
+            for raw_neg in (base_neg, "，".join(auto_neg_terms)):
+                for tok in re.split(r"[，,、;；]+", raw_neg):
+                    cleaned = tok.strip()
+                    if cleaned and cleaned not in seen_neg_terms:
+                        seen_neg_terms.add(cleaned)
+                        neg_parts.append(cleaned)
+            if neg_parts:
+                scene["negative"] = "，".join(neg_parts)
+
     scene, seed = _apply_shot_prompt_overrides(
         shot, scene, seed, allow_seed_override=allow_seed_override
     )
@@ -1030,13 +1098,52 @@ def shot_consistency_fingerprint(
     return digest
 
 
+_NON_ANCHOR_FRAMING_TOKENS = (
+    "远景",
+    "大远景",
+    "全景",
+    "航拍",
+    "空镜",
+    "背影",
+    "侧背",
+    "不拍人脸",
+    "手部",
+    "特写只锁手",
+    "器物",
+    "双人",
+    "三人",
+    "众人",
+    "全员",
+    "群像",
+    "1v1",
+    "对峙",
+)
+
+
+def _is_eligible_auto_anchor_shot(shot: Shot, resolved: list[dict[str, Any]]) -> bool:
+    """Only capture clean single-character portrait shots as auto-anchors (never wide/multi/hand shots)."""
+    if len(resolved) != 1:
+        return False
+    sc = shot.scene_context if isinstance(shot.scene_context, dict) else {}
+    framing = str(sc.get("framing") or "").strip()
+    continuity = str(sc.get("continuity") or "").strip()
+    if any(tok in continuity for tok in ("不拍人脸", "手部特写", "器物与手部特写")):
+        return False
+    if framing:
+        if any(tok in framing for tok in _NON_ANCHOR_FRAMING_TOKENS):
+            return False
+        if not any(tok in framing for tok in ("近景", "特写", "中近", "半身", "主讲", "过肩", "肖像", "定妆")):
+            return False
+    return True
+
+
 def record_auto_anchor_frame(
     manifest: ProjectManifest,
     root: str | Path,
     shot: Shot,
     image_path: str | Path,
 ) -> list[str]:
-    """In anchor_ref mode, capture the first generated shot image as an anchor ref."""
+    """In anchor_ref mode, capture an eligible solo portrait shot image as an anchor ref."""
     mode, _ = validate_consistency_settings(manifest.consistency_mode, manifest.style_preset)
     if mode != "anchor_ref":
         return []
@@ -1045,6 +1152,8 @@ def record_auto_anchor_frame(
         return []
     sync_character_bible(manifest)
     resolved = resolve_shot_characters(manifest, shot)
+    if not _is_eligible_auto_anchor_shot(shot, resolved):
+        return []
     updated: list[str] = []
     for char in resolved:
         key = _match_bible_key(manifest.character_bible, str(char.get("key") or char.get("name") or ""))
@@ -1254,8 +1363,11 @@ def generate_character_portrait(
     deidentify_traits: str | None = None,
     three_d_contour: bool | None = None,
     max_identity_similarity: float | None = None,
+    output_dir: str | Path | None = None,
+    filename_stem: str | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
-    """Generate and persist a dedicated character reference portrait into artifacts/characters/."""
+    """Generate and persist a dedicated character reference portrait (studio master or per-project)."""
     sync_character_bible(manifest)
     matched = _match_bible_key(manifest.character_bible, character_key)
     key = matched or _slug_character_key(character_key)
@@ -1265,14 +1377,23 @@ def generate_character_portrait(
 
     from .providers import build_project_image_provider
 
-    provider = image_provider or build_project_image_provider(manifest, Path(root))
-    portrait_dir = Path(root) / "artifacts" / "characters"
+    portrait_dir = Path(output_dir) if output_dir is not None else (Path(root) / "artifacts" / "characters")
     portrait_dir.mkdir(parents=True, exist_ok=True)
-    safe_file = safe_character_filename(key)
-    output_path = portrait_dir / f"{safe_file}.png"
+    safe_file = str(filename_stem).strip() if isinstance(filename_stem, str) and filename_stem.strip() else safe_character_filename(key)
+    output_path = (portrait_dir / f"{safe_file}.png").resolve()
+    master_anchor_id = f"char-master-{safe_file}"
 
     saved_mode = manifest.consistency_mode
     saved_ref = profile.get("ref_image")
+
+    if output_path.is_file() and not force and from_photo is None:
+        profile["ref_image"] = str(output_path)
+        profile["anchor_shot_id"] = master_anchor_id
+        if saved_ref and str(saved_ref) != str(output_path):
+            invalidate_character_shots(manifest, key)
+        return profile
+
+    provider = image_provider or build_project_image_provider(manifest, Path(root))
 
     if from_photo is not None:
         photo_path = Path(from_photo).expanduser().resolve()
@@ -1347,29 +1468,45 @@ def generate_character_portrait(
             invalidate_character_shots(manifest, key)
         return profile
 
-    visual = format_character_visuals([profile], max_chars=180)
+    visual = format_character_visuals([profile], max_chars=220)
     use_3d = (
         bool(three_d_contour)
         if three_d_contour is not None
-        else (getattr(manifest, "style_preset", None) == "stylized_3d_anime")
+        else (getattr(manifest, "style_preset", None) in {"stylized_3d_anime", "guofeng_3d"})
     )
-    if use_3d:
+    is_masked = bool(_VOICE_MASKED_RE.search(visual) or (isinstance(profile.get("voice_profile"), dict) and profile["voice_profile"].get("masked_no_lips")))
+    if is_masked:
         action_text = (
-            f"单人角色标准设定立绘，正面微侧15度半身构图，立体3D面部骨相轮廓，高挺鼻梁与清晰下颌线转折，"
-            f"纯色简洁深灰背景，人物：{visual}"
+            f"单人角色标准设定立绘，正面微侧15度立体半身构图，头盔甲胄与光滑无五官无嘴覆面甲纹丝不露人脸，"
+            f"肩甲披风与所持长兵材质细节完全清晰，纯色简洁深灰影棚背景，严格单人且禁止文字；人物：{visual}"
+        )
+        lighting_text = "45度冷调柔光主光配柔和银边轮廓光，凸显甲胄金属浮雕与无嘴光滑覆面质感"
+        framing_text = "正面微侧15度立体半身标准立绘"
+        neg_text = "bare human face, exposed human skin face, open mouth, uncovered lips, second person, split panel, readable text"
+    elif use_3d:
+        action_text = (
+            f"单人角色标准设定立绘，正面微侧15度半身构图，极致鲜明的三维面部骨相辨识度（独立颧骨、眼型、鼻梁与下颌折角结构），"
+            f"纯色简洁深灰影棚背景，严格单人且禁止文字，人物：{visual}"
         )
         lighting_text = "45度立体柔光主光配柔和侧逆轮廓光，凸显3D鼻梁与下颌线骨相体积"
         framing_text = "正面微侧15度立体半身标准立绘"
+        neg_text = "generic anime clone face, second person, split panel, collage, multi-view turnaround text, readable characters, watermark"
     else:
         action_text = f"单人角色标准设定立绘，正面半身构图，纯色简洁浅灰背景，人物：{visual}"
         lighting_text = "均匀柔和正面棚拍光"
         framing_text = "正面半身标准立绘"
+        neg_text = "second person, split panel, collage, readable text"
+
+    if force and output_path.is_file():
+        output_path.unlink(missing_ok=True)
 
     portrait_shot = Shot(
-        id=f"char-{safe_file}",
+        id=master_anchor_id,
         text=action_text,
         scene_id="character-bible",
         character_locks=[key],
+        prompt_override=action_text,
+        negative_override=neg_text,
         scene_context={
             "visual_action": action_text,
             "location": "纯色简洁影棚背景",
@@ -1383,8 +1520,166 @@ def generate_character_portrait(
         saved_path = provider.generate(portrait_shot, output_path)
     finally:
         manifest.consistency_mode = saved_mode
-    profile["ref_image"] = str(saved_path)
-    profile["anchor_shot_id"] = portrait_shot.id
-    if saved_ref and str(saved_ref) != str(saved_path):
+    profile["ref_image"] = str(Path(saved_path).resolve())
+    profile["anchor_shot_id"] = master_anchor_id
+    if saved_ref and str(saved_ref) != str(profile["ref_image"]):
         invalidate_character_shots(manifest, key)
     return profile
+
+
+_VOICE_MASKED_RE = re.compile(
+    r"(?:(?<![无不未没非])(?<!不戴)(?<!未戴)(?<!没戴)(?<!不戴玄金)(?<!未戴玄金)(?<!没戴玄金)(?<!无玄金)(?<!不玄金)(?:覆面|金属面具)"
+    r"|(?<![不未没非])无嘴面具"
+    r"|(?<!no\s)(?<!not\s)(?<!without\s)(?:blank\s+(?:golden\s+)?faceplate|solid\s+mask|mouthless))",
+    re.IGNORECASE,
+)
+_VOICE_FEMALE_EXTRA_RE = re.compile(r"(?:女|师姐|少女|妇|妹|母|奶|阿禾|female|woman|girl|sister)", re.IGNORECASE)
+_VOICE_MALE_EXTRA_RE = re.compile(
+    r"(?:男|少年|老祝|老将|老僧|和尚|小和尚|汉子|壮汉|妖君|星官|门人|道修|青年|祭司|将军|师弟|brother|male|man|boy|general|monk|envoy|elder)",
+    re.IGNORECASE,
+)
+
+
+def resolve_character_voice_spec(
+    speaker: str,
+    character_bible: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve deterministic gender, age group, F0 pitch bounds, mask state, and English H3 descriptors."""
+    clean_speaker = (speaker or "").strip()
+    entry: dict[str, Any] = {}
+    if isinstance(character_bible, dict):
+        if clean_speaker in character_bible and isinstance(character_bible[clean_speaker], dict):
+            entry = character_bible[clean_speaker]
+        else:
+            for key, val in character_bible.items():
+                if isinstance(val, dict) and (
+                    str(val.get("name") or "").strip() == clean_speaker
+                    or str(key).strip().lower() == clean_speaker.lower()
+                ):
+                    entry = val
+                    break
+
+    vp = entry.get("voice_profile") if isinstance(entry.get("voice_profile"), dict) else {}
+    blob = " ".join(
+        str(x)
+        for x in (
+            clean_speaker,
+            entry.get("gender") or "",
+            entry.get("age_stage") or "",
+            entry.get("role") or "",
+            entry.get("stage_1") or "",
+            entry.get("visual_dna") or "",
+            entry.get("appearance") or "",
+        )
+        if x
+    )
+
+    explicit_gender = str(vp.get("gender") or entry.get("gender") or "").strip().lower()
+    if explicit_gender in {"male", "m", "男"}:
+        gender = "male"
+    elif explicit_gender in {"female", "f", "女"}:
+        gender = "female"
+    else:
+        inferred = _infer_text_gender(blob)
+        if inferred in {"male", "female"}:
+            gender = inferred
+        else:
+            has_f = bool(_VOICE_FEMALE_EXTRA_RE.search(blob))
+            has_m = bool(_VOICE_MALE_EXTRA_RE.search(blob))
+            if has_f and not has_m:
+                gender = "female"
+            elif has_m and not has_f:
+                gender = "male"
+            elif "星官" in clean_speaker or "妖君" in clean_speaker or "老祝" in clean_speaker or "和尚" in blob:
+                gender = "male"
+            else:
+                gender = "unknown"
+
+    explicit_age = str(vp.get("age_group") or "").strip().lower()
+    if explicit_age in {"youth", "adult", "elder"}:
+        age_group = explicit_age
+    else:
+        age_m = re.search(r"(\d{1,2})\s*岁", blob)
+        if age_m:
+            age_num = int(age_m.group(1))
+            age_group = "youth" if age_num <= 19 else ("elder" if age_num >= 55 else "adult")
+        elif any(tok in blob for tok in ("老", "花白", "银白", "70", "68", "62", "60", "55", "elder", "aged")):
+            age_group = "elder"
+        elif any(tok in blob for tok in ("少年", "少女", "村童", "孩子", "孩童", "youth", "teen")):
+            age_group = "youth"
+        else:
+            age_group = "adult"
+
+    if "masked_no_lips" in vp:
+        masked_no_lips = bool(vp["masked_no_lips"])
+    else:
+        masked_no_lips = bool(_VOICE_MASKED_RE.search(blob))
+
+    f0_min = vp.get("f0_min_hz")
+    f0_max = vp.get("f0_max_hz")
+    if isinstance(f0_min, (int, float)) and isinstance(f0_max, (int, float)) and float(f0_max) > float(f0_min) > 0:
+        f0_range = (round(float(f0_min), 1), round(float(f0_max), 1))
+    elif gender == "female":
+        f0_range = (162.0, 330.0)
+    elif gender == "male":
+        if age_group == "youth":
+            f0_range = (85.0, 198.0)
+        elif age_group == "elder":
+            f0_range = (70.0, 185.0)
+        else:
+            f0_range = (75.0, 192.0)
+    else:
+        f0_range = (70.0, 330.0)
+
+    raw_subj = str(vp.get("english_subject") or "").strip()
+    raw_subj = re.sub(r"[\u4e00-\u9fff]+", "", raw_subj).strip()
+    if not raw_subj:
+        if masked_no_lips:
+            raw_subj = "the armored masked celestial envoy"
+        elif gender == "female":
+            raw_subj = "the young woman" if age_group == "youth" else ("the elder woman" if age_group == "elder" else "the woman")
+        elif gender == "male":
+            if "和尚" in blob or "僧" in blob:
+                raw_subj = "the bald monk"
+            elif age_group == "elder":
+                raw_subj = "the aged bearded elder"
+            elif age_group == "youth":
+                raw_subj = "the teenage boy"
+            else:
+                raw_subj = "the rugged man"
+        elif clean_speaker.isascii() and clean_speaker and clean_speaker.lower() != "speaker":
+            raw_subj = clean_speaker
+        else:
+            raw_subj = "the foreground speaker"
+
+    raw_desc = str(vp.get("voice_descriptor_en") or "").strip()
+    raw_desc = re.sub(r"[\u4e00-\u9fff]+", "", raw_desc).strip()
+    if not raw_desc:
+        if masked_no_lips:
+            raw_desc = "a cold resonant deep male baritone voice echoing behind a motionless metal mask"
+        elif gender == "female":
+            if age_group == "youth":
+                raw_desc = "a crisp bright young female voice"
+            elif age_group == "elder":
+                raw_desc = "a calm seasoned elder female alto voice"
+            else:
+                raw_desc = "a clear expressive young adult female voice"
+        elif gender == "male":
+            if age_group == "elder":
+                raw_desc = "a weathered raspy aged male baritone voice"
+            elif age_group == "youth":
+                raw_desc = "a clear resolute young male tenor-baritone voice"
+            else:
+                raw_desc = "a steady resonant adult male baritone voice"
+        else:
+            raw_desc = "a clear natural voice matching the character"
+
+    return {
+        "speaker": clean_speaker or "Speaker",
+        "gender": gender,
+        "age_group": age_group,
+        "masked_no_lips": masked_no_lips,
+        "f0_range_hz": f0_range,
+        "english_subject": raw_subj,
+        "voice_descriptor_en": raw_desc,
+    }

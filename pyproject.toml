@@ -10,9 +10,35 @@ requires-python = ">=3.11"
 classifiers = ["Private :: Do Not Upload"]
 
 [project.optional-dependencies]
-preview = ["Pillow>=10.1", "imageio-ffmpeg>=0.5"]
-mcp = ["mcp>=1.0", "opencv-python>=4.8", "Pillow>=10.1"]
+secondary-asr = ["kaldi-native-fbank>=1.21", "onnxruntime>=1.18", "numpy>=1.26"]
+production = ["cryptography>=42", "numpy>=1.26", "faster-whisper>=1.1", "filelock>=3.12", "psutil>=5.9", "opencv-python>=4.8", "Pillow>=10.1", "imageio-ffmpeg>=0.5", "scipy>=1.11"]
+handoff = ["filelock>=3.12", "psutil>=5.9"]
+windows-critics = ["pywin32>=306; sys_platform == 'win32'"]
+preview = ["Pillow>=10.1", "imageio-ffmpeg>=0.5", "numpy>=1.26"]
+mcp = ["mcp>=1.0", "opencv-python>=4.8", "Pillow>=10.1", "numpy>=1.26"]
 asr = ["faster-whisper>=1.1"]
+corpus = ["chromadb>=1.0", "fastembed>=0.5", "zhconv>=1.4", "huggingface-hub>=0.23"]
+tts = ["edge-tts>=7.0"]
+tts-dashscope = ["dashscope>=1.20"]
+mastering = ["numpy>=1.26", "scipy>=1.11"]
+dev = ["pytest>=8.0"]
+all = [
+  "cryptography>=42", "filelock>=3.12", "psutil>=5.9", "pywin32>=306; sys_platform == 'win32'",
+  "Pillow>=10.1",
+  "imageio-ffmpeg>=0.5",
+  "numpy>=1.26",
+  "scipy>=1.11",
+  "mcp>=1.0",
+  "opencv-python>=4.8",
+  "faster-whisper>=1.1",
+  "chromadb>=1.0",
+  "fastembed>=0.5",
+  "zhconv>=1.4",
+  "huggingface-hub>=0.23",
+  "edge-tts>=7.0",
+  "dashscope>=1.20",
+  "pytest>=8.0",
+]
 
 [tool.setuptools.packages.find]
 include = ["story_media_orchestrator*"]
